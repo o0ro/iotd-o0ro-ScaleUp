@@ -1,0 +1,43 @@
+# Build-Ergebnisse (gehoeren in Releases)
+*.dll
+*.exe
+*.obj
+*.o
+*.lib
+*.exp
+*.def
+*.map
+*.pdb
+*.ilk
+out/
+build/
+
+# Logs und Laufzeitdateien
+*.log
+*.tmp
+frame_*.txt
+profil_*.txt
+*.tga
+
+# Backups
+Backups/
+*.bak
+*.orig
+
+# Spieldaten (urheberrechtlich geschuetzt)
+Data/
+wrapper/
+
+# Windows / Editoren
+Thumbs.db
+desktop.ini
+.vscode/
+.vs/
+
+# Projektnotizen
+claude/
+.claude/
+CLAUDE.md
+
+# Wird vom Trainer beim ersten Start selbst erstellt
+scaleup.ini

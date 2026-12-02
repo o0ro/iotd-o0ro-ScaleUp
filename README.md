@@ -1,0 +1,150 @@
+# ScaleUp – Quality of life mod for The I of the Dragon
+
+Quality of life mod (`scaleup.dll`) for **The I of the Dragon** – **no cheats**: adjustable difficulty (enemy strength, XP, invasions, lairs), auto target settings, key mapper, buff display, no altitude limit, mission text and statistics. Press **F11** in game to open the menu (key can be changed).
+
+These functions were part of the [ROAR Trainer](https://github.com/o0ro/iotd-o0ro-ROAR-Trainer) up to v0.78. ScaleUp has them on its own, so you can use them without the cheats – or together with the trainer (v0.79 or newer).
+
+## Contents
+- [Requirements](#requirements) · [Installation](#installation) · [Usage](#usage)
+- [Functions](#functions)
+  - [DRAGON](#dragon) – no altitude limit
+  - [TARGET](#target) – auto target mode and range
+  - [DIFFICULTY](#difficulty) – [Presets and sliders](#presets-and-sliders) · [Invasion](#invasion) · [Lairs](#lairs)
+  - [KEYS](#keys) – menu key, key mapper, repair controls
+  - [BUFFS](#buffs) – [buff display](#buff-display)
+  - [WORLD](#world) – current mission
+  - [EXTRA](#extra) – profiles, statistics
+  - [Debug page](#debug-page-dbg)
+- [Files](#files) · [How it is loaded](#how-it-is-loaded)
+- [Build](#build) · [Changelog](#changelog) · [License](#license)
+
+## Requirements
+- **The I of the Dragon – English Steam version.** Other versions are not supported.
+- **[o0ro Modpatcher](https://github.com/o0ro/iotd-o0ro-Modpatcher) – required for installation.** It patches the game EXE so the mod is loaded, and ships **EmberSight**, the shared overlay that draws the menu.
+- Works together with the [ROAR Trainer](https://github.com/o0ro/iotd-o0ro-ROAR-Trainer) (v0.79 or newer), [Dragon GFX](https://github.com/o0ro/iotd-o0ro-Dragon-GFX) and [NetWing](https://github.com/o0ro/iotd-o0ro-NetWing).
+
+## Installation
+1. Extract the release ZIP (`scaleup.dll`) into the game folder.
+2. Run the **o0ro Modpatcher** and enable **ScaleUp** (it makes the game load `scaleup.dll` instead of `OLEAUT32.dll`; EmberSight is enabled with it).
+3. Start the game and press **F11**. On the first start ScaleUp creates the folder `scaleup-mod` with `scaleup.ini` (settings) and `scaleup.log`.
+
+The Modpatcher makes a backup of `TheIOfTheDragon.exe` before every change.
+
+## Usage
+- **F11** opens and closes the menu (changeable in the KEYS tab).
+- Drag the header to move the window. Header buttons: **DE / EN** (language), **ZOOM − / +** (size), **DBG** (debug page). Language, zoom and position are shared with the other mods (`embersight-mod/embersight.ini`).
+- All settings are saved in `scaleup.ini` and restored on the next start.
+- With an older ROAR Trainer (before v0.79) the functions that use the same game code stay off; the menu and the log say which.
+
+## Functions
+
+### DRAGON
+| Function | Description |
+|---|---|
+| Status | Level, XP, stamina and food of your dragon |
+| No altitude limit | Fly higher than the game allows |
+
+### TARGET
+| Function | Description |
+|---|---|
+| Auto target | Picks the target with the game's target key. Modes: standard (view direction), nearest first, farthest first, strongest (most HP), weakest (least HP) |
+| Range, near radius, view angle, min. distance | Fine-tune which enemies the auto target picks (or leave at game default) |
+
+### DIFFICULTY
+Global settings for all enemies. They apply to every enemy (not your own side, no civilians), also to newly spawned ones; values changed by buffs are kept.
+
+#### Presets and sliders
+| Function | Description |
+|---|---|
+| Presets | EASY, NORMAL, HARD, NIGHTMARE |
+| Damage to the player | 25 – 1000 % |
+| Enemy hit points | 25 – 1000 % (current HP are scaled with the maximum) |
+| Attack speed | 25 – 1000 % |
+| Move speed | 25 – 1000 % |
+| Regeneration | 25 – 1000 % |
+| XP for kills | 25 – 1000 % |
+
+#### Invasion
+| Function | Description |
+|---|---|
+| Small / medium / big | Starts an invasion in the current area now; the monsters come from the lairs of a neighbouring area |
+| Next invasion | Shows when the next invasion of each size is due and about how many monsters it brings |
+
+#### Lairs
+| Function | Description |
+|---|---|
+| New lairs despite town | A living town normally stops new lairs in its whole area – this switch lifts that block |
+| Lair speed | ×1 – ×10: build time, production time and respawn delay of all lair types |
+
+### KEYS
+| Function | Description |
+|---|---|
+| Menu key | Change the key that opens ScaleUp (default **F11**) |
+| Key mapper | Remap spell and weapon keys; a key that is already in use gets swapped. Reset single keys or all |
+| Repair controls | Restores the game's default key bindings (only when you press it) |
+
+### BUFFS
+| Function | Description |
+|---|---|
+| Buff display | Shows the remaining time of your buffs in game; on / off, position and size adjustable |
+
+#### Buff display
+| Buff display in game (middle left) |
+|---|
+| ![](screenshots/scaleup_buff_display.jpg) |
+
+### WORLD
+| Function | Description |
+|---|---|
+| Current mission | Mission text and target area |
+
+### EXTRA
+| Function | Description |
+|---|---|
+| Profiles 1–4 | Save and load all ScaleUp settings. Names can be set in `scaleup.ini` (`[Profile1..4] Name=`) |
+| Statistics | Kills by the dragon, souls delivered, soul energy and play time – per session and total; reset button |
+
+### Debug page (DBG)
+Detailed log in `scaleup.log` and the status of every hook (active / off and why). Off by default; version, hooks and errors are always logged.
+
+## Files
+| File | Purpose |
+|---|---|
+| `scaleup.dll` | The mod (game folder) |
+| `scaleup-mod/scaleup.ini` | Settings (created by the mod): `[ScaleUp]` (Key = virtual key code, 122 = F11), `[Overlay]`, `[Dragon]`, `[AutoTarget]`, `[Buffs]`, `[Difficulty]`, `[Keys]`, `[Profile1..4]`, `[Statistics]`, `[Debug]` |
+| `scaleup-mod/scaleup.log` | Log |
+
+### How it is loaded
+`OLEAUT32.dll` is not removed. The game only uses one function of it (`SysFreeString`), which `scaleup.dll` forwards to the real one:
+
+```
+Original:  TheIOfTheDragon.exe -> OLEAUT32.dll
+Modded:    TheIOfTheDragon.exe -> scaleup.dll -> oleaut32.dll
+```
+
+All changes to the game are made in memory only. Every hook checks the original game code first and stays off if it is different. The two places that the ROAR Trainer also uses (damage and souls) are chained, so both mods work in any load order.
+
+## Build
+
+Requires LLVM (clang + lld) and a Bash shell (e.g. Git Bash):
+
+```sh
+cd src
+MSYS_NO_PATHCONV=1 PATH="$PATH:/c/Program Files/LLVM/bin" sh build.sh
+```
+
+Output: `src/out/scaleup.dll` → copy it into the game folder. `src/embersight.h` is a copy of the EmberSight header from the [Modpatcher](https://github.com/o0ro/iotd-o0ro-Modpatcher) repository.
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md).
+
+## License
+
+© 2026 [**o0ro**](https://github.com/o0ro) – [CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)
+
+- You may share and modify this work **with credit to [o0ro](https://github.com/o0ro)** and a link to this repository.
+- **No commercial use.**
+- Modified versions must use the same license.
+
+"The I of the Dragon" and all game files belong to their respective owners. This repository contains no original game files.
