@@ -1,6 +1,38 @@
 # ScaleUp (scaleup.dll) – Changelog
 
 Quality-of-life mod for "The I of the Dragon" (no cheats). Menu as EmberSight panel "SCALEUP".
+## v0.09 – 2026-12-03
+- Tab BUFFS: button MOVE WINDOW shows an example buff window (also without active buffs) while the menu is open;
+  the buff window can be dragged with the mouse, the free position is saved ([Buffs] X/Y). < > switch back to fixed places.
+
+## v0.08 – 2026-12-03
+- SHOW ALL MISSIONS: missions are clickable and open a page with the full mission text (from MainMission.dsc,
+  embedded as src\mistext.h), area, rewards and optional goals; < > go to the previous/next mission, BACK returns to the list.
+
+## v0.07 – 2026-12-02
+- Tab WORLD renamed to MISSION: shows the recognised mission (number + name) with its description and target area,
+  a field EXTRA GOALS AND REWARDS for the current mission and a button SHOW ALL MISSIONS (list of all 48 missions with
+  area, rewards and optional goals; done = grey, current = green; 6 per page).
+- Data from Data\Scripts\English\MainMission.dsc. The game has no real bonus system: "extra" means optional goals
+  and conditional rewards (e.g. caravan survivors, Star of Health / Kindjal).
+
+## v0.06 – 2026-12-02
+- Bounty display can be dragged with the mouse while the ScaleUp menu (EmberSight overlay mouse) is open; the free position is saved ([Bounty] X/Y in 1/1000 of the screen). The < > buttons switch back to the fixed positions.
+
+## v0.05 – 2026-12-02
+- Bounty display: own position (6 places, default opposite of the buff display) and size 40–150 % (default 80 %), [Bounty] Position/Size.
+- STAR ENEMIES challenge lowered to 1/2/3 (star enemies are rare).
+
+## v0.04 – 2026-12-02
+- New tab BOUNTY: reward strength OFF/LOW/NORMAL/HIGH ([Bounty] Strength, default NORMAL).
+  - Bounty stages: kill 25 enemies (+15 per stage, max. 150) -> skill points (strength + 1) and XP (scales with the dragon's level).
+  - Three challenges at a time, one of each kind with a random level and reward (XP, skill points or crystals):
+    COMBO (3 kills in 10 s / 5 in 15 s / 8 in 20 s), NO HIT (5/10/20 kills without taking damage), STAR ENEMIES (3/6/12 enemies with a star).
+    A done challenge is replaced by a new one; NEW rerolls one; RESET starts over.
+  - Optional in-game display of the progress (opposite side of the buff display) with a message when something is done.
+  - Uses the existing kill and damage hooks only; progress is saved in scaleup.ini [Bounty].
+- Tab order: DBG moves behind BOUNTY (one-time migration, [Overlay] TabOrder=2).
+
 ## v0.03 – 2026-12-02
 - Runs together with the Roar Trainer (v0.79 or newer, which no longer has these functions): no passive mode any more.
 - Shared call places 0x41619C (souls) and 0x43CA9D (damage) are chained with the trainer in any load order; all other hooks still check the original bytes.

@@ -1,19 +1,20 @@
 # ScaleUp – Quality of life mod for The I of the Dragon
 
-Quality of life mod (`scaleup.dll`) for **The I of the Dragon** – **no cheats**: adjustable difficulty (enemy strength, XP, invasions, lairs), auto target settings, key mapper, buff display, no altitude limit, mission text and statistics. Press **F11** in game to open the menu (key can be changed).
+Quality of life mod (`scaleup.dll`) for **The I of the Dragon** – **no cheats**: adjustable difficulty (enemy strength, XP, invasions, lairs), bounty stages and challenges, auto target settings, key mapper, movable buff display, no altitude limit, full mission texts and statistics. Press **F11** in game to open the menu (key can be changed).
 
 These functions were part of the [ROAR Trainer](https://github.com/o0ro/iotd-o0ro-ROAR-Trainer) up to v0.78. ScaleUp has them on its own, so you can use them without the cheats – or together with the trainer (v0.79 or newer).
 
 ## Contents
 - [Requirements](#requirements) · [Installation](#installation) · [Usage](#usage)
 - [Functions](#functions)
-  - [DRAGON](#dragon) – no altitude limit
+  - [DRAGON](#dragon) – status, no altitude limit
   - [TARGET](#target) – auto target mode and range
   - [DIFFICULTY](#difficulty) – [Presets and sliders](#presets-and-sliders) · [Invasion](#invasion) · [Lairs](#lairs)
   - [KEYS](#keys) – menu key, key mapper, repair controls
-  - [BUFFS](#buffs) – [buff display](#buff-display)
-  - [WORLD](#world) – current mission
+  - [BUFFS](#buffs) – [buff display](#buff-display), move it with the mouse
+  - [MISSION](#mission) – current mission, [all 48 missions with full text](#mission-list)
   - [EXTRA](#extra) – profiles, statistics
+  - [BOUNTY](#bounty) – bounty stages, challenges, progress display
   - [Debug page](#debug-page-dbg)
 - [Files](#files) · [How it is loaded](#how-it-is-loaded)
 - [Build](#build) · [Changelog](#changelog) · [License](#license)
@@ -41,8 +42,12 @@ The Modpatcher makes a backup of `TheIOfTheDragon.exe` before every change.
 ### DRAGON
 | Function | Description |
 |---|---|
-| Status | Level, XP, stamina and food of your dragon |
-| No altitude limit | Fly higher than the game allows |
+| Status | Level, XP, HP, stamina and food of your dragon |
+| No altitude limit | Fly higher than the game allows; shows current height, target height and maximum |
+
+| Menu | No altitude limit in game |
+|---|---|
+| <img src="screenshots/scaleup_menu_dragon.png" width="400"> | ![](screenshots/scaleup_no-height-limit.jpg) |
 
 ### TARGET
 | Function | Description |
@@ -50,8 +55,12 @@ The Modpatcher makes a backup of `TheIOfTheDragon.exe` before every change.
 | Auto target | Picks the target with the game's target key. Modes: standard (view direction), nearest first, farthest first, strongest (most HP), weakest (least HP) |
 | Range, near radius, view angle, min. distance | Fine-tune which enemies the auto target picks (or leave at game default) |
 
+<p align="center"><img src="screenshots/scaleup_menu_target.png" width="500" alt="TARGET tab"></p>
+
 ### DIFFICULTY
 Global settings for all enemies. They apply to every enemy (not your own side, no civilians), also to newly spawned ones; values changed by buffs are kept.
+
+<p align="center"><img src="screenshots/scaleup_menu_difficulty.png" width="500" alt="DIFFICULTY tab"></p>
 
 #### Presets and sliders
 | Function | Description |
@@ -80,29 +89,65 @@ Global settings for all enemies. They apply to every enemy (not your own side, n
 | Function | Description |
 |---|---|
 | Menu key | Change the key that opens ScaleUp (default **F11**) |
-| Key mapper | Remap spell and weapon keys; a key that is already in use gets swapped. Reset single keys or all |
+| Key mapper | Remap weapon and spell keys; a key that is already in use gets swapped (green = remapped). Reset single keys or all |
 | Repair controls | Restores the game's default key bindings (only when you press it) |
+
+<p align="center"><img src="screenshots/scaleup_menu_keys.png" width="500" alt="KEYS tab"></p>
 
 ### BUFFS
 | Function | Description |
 |---|---|
-| Buff display | Shows the remaining time of your buffs in game; on / off, position and size adjustable |
+| Buff display | Shows the remaining time of your buffs and debuffs in game with a bar; on / off, size |
+| Position | Six fixed places (< >), or **MOVE WINDOW**: shows an example buff window (also without active buffs) that you drag with the mouse; the free position is saved |
+
+<p align="center"><img src="screenshots/scaleup_menu_buffs.png" width="500" alt="BUFFS tab"></p>
 
 #### Buff display
-| Buff display in game (middle left) |
-|---|
-| ![](screenshots/scaleup_buff_display.jpg) |
+| Moving the buff window (example buffs, top left) | Buff display in game (middle left) |
+|---|---|
+| ![](screenshots/scaleup_buff-display-move.jpg) | ![](screenshots/scaleup_buff_display.jpg) |
 
-### WORLD
+### MISSION
 | Function | Description |
 |---|---|
-| Current mission | Mission text and target area |
+| Current mission | Number, name, description and target area of the recognised mission |
+| Extra goals and rewards | Optional goals and conditional rewards of the current mission (the game has no real bonus system – e.g. caravan survivors) |
+| Show all missions | List of all 48 missions (6 per page): area, rewards and optional goals; done = grey, current = green |
+| Mission text | Click a mission: full mission text from the game's script, area, rewards and optional goals; < > previous / next, BACK to the list |
+
+<p align="center"><img src="screenshots/scaleup_menu_mission.png" width="500" alt="MISSION tab"></p>
+
+#### Mission list
+| All missions | Mission text |
+|---|---|
+| ![](screenshots/scaleup_menu_mission-list.png) | ![](screenshots/scaleup_menu_mission-text-1.png) |
+
+<details>
+<summary>Another mission text (caravan escort)</summary>
+
+<p align="center"><img src="screenshots/scaleup_menu_mission-text-2.png" width="500"></p>
+
+</details>
 
 ### EXTRA
 | Function | Description |
 |---|---|
 | Profiles 1–4 | Save and load all ScaleUp settings. Names can be set in `scaleup.ini` (`[Profile1..4] Name=`) |
 | Statistics | Kills by the dragon, souls delivered, soul energy and play time – per session and total; reset button |
+
+<p align="center"><img src="screenshots/scaleup_menu_extra.png" width="500" alt="EXTRA tab"></p>
+
+### BOUNTY
+Extra rewards for fighting – optional, no cheat: you earn them by playing.
+
+| Function | Description |
+|---|---|
+| Reward strength | OFF, LOW, NORMAL (default), HIGH |
+| Bounty stages | Kill 25 enemies (+15 per stage, max. 150) → skill points and XP (grows with the dragon's level) |
+| Challenges | Three at a time, one of each kind, with random level and reward (XP, skill points or crystals): **COMBO** (3 kills in 10 s / 5 in 15 s / 8 in 20 s), **NO HIT** (5 / 10 / 20 kills without taking damage), **STAR ENEMIES** (1 / 2 / 3 enemies with a star). A done challenge is replaced; **NEW** rerolls one, **RESET** starts over |
+| Progress display | Optional in game, with a message when something is done; six fixed places or dragged freely with the mouse while the menu is open; size 40 – 150 % |
+
+<p align="center"><img src="screenshots/scaleup_menu_bounty.png" width="500" alt="BOUNTY tab"></p>
 
 ### Debug page (DBG)
 Detailed log in `scaleup.log` and the status of every hook (active / off and why). Off by default; version, hooks and errors are always logged.
@@ -111,7 +156,7 @@ Detailed log in `scaleup.log` and the status of every hook (active / off and why
 | File | Purpose |
 |---|---|
 | `scaleup.dll` | The mod (game folder) |
-| `scaleup-mod/scaleup.ini` | Settings (created by the mod): `[ScaleUp]` (Key = virtual key code, 122 = F11), `[Overlay]`, `[Dragon]`, `[AutoTarget]`, `[Buffs]`, `[Difficulty]`, `[Keys]`, `[Profile1..4]`, `[Statistics]`, `[Debug]` |
+| `scaleup-mod/scaleup.ini` | Settings (created by the mod): `[ScaleUp]` (Key = virtual key code, 122 = F11), `[Overlay]`, `[Dragon]`, `[AutoTarget]`, `[Buffs]`, `[Bounty]`, `[Difficulty]`, `[Keys]`, `[Profile1..4]`, `[Statistics]`, `[Debug]` |
 | `scaleup-mod/scaleup.log` | Log |
 
 ### How it is loaded

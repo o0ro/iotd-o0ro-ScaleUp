@@ -41,3 +41,6 @@ CLAUDE.md
 
 # Wird vom Trainer beim ersten Start selbst erstellt
 scaleup.ini
+
+# Mission texts from the game data (copyrighted), generated locally
+src/mistext.h
