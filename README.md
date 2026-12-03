@@ -6,8 +6,6 @@ Quality of life mod (`scaleup.dll`) for **The I of the Dragon** – **no cheats*
 
 These functions were part of the [ROAR Trainer](https://github.com/o0ro/iotd-o0ro-ROAR-Trainer) up to v0.78. ScaleUp has them on its own, so you can use them without the cheats – or together with the trainer (v0.79 or newer).
 
-> This page describes v0.09. The current release is still **v0.03**: the tabs MISSION (full mission texts) and BOUNTY and the movable buff window come with the next release.
-
 ## Contents
 - [Requirements](#requirements) · [Installation](#installation) · [Usage](#usage)
 - [Functions](#functions)
@@ -101,7 +99,7 @@ Global settings for all enemies. They apply to every enemy (not your own side, n
 ### BUFFS
 | Function | Description |
 |---|---|
-| Buff display | Shows the remaining time of your buffs and debuffs in game with a bar; on / off, size |
+| Buff display | Shows the remaining time of your buffs and debuffs in game with a bar; on / off, size. Hidden while Dragon GFX hides the HUD (HUD key, photo mode) |
 | Position | Six fixed places (< >), or **MOVE WINDOW**: shows an example buff window (also without active buffs) that you drag with the mouse; the free position is saved |
 
 <p align="center"><img src="screenshots/scaleup_menu_buffs.png" width="500" alt="BUFFS tab"></p>
@@ -114,7 +112,7 @@ Global settings for all enemies. They apply to every enemy (not your own side, n
 ### MISSION
 | Function | Description |
 |---|---|
-| Current mission | Number, name, description and target area of the recognised mission |
+| Current mission | Number, name, description and target area of the recognised mission. The mission texts are read from the game's own `Data/Scripts/English/MainMission.dsc` (nothing from the game is included in the mod) |
 | Extra goals and rewards | Optional goals and conditional rewards of the current mission (the game has no real bonus system – e.g. caravan survivors) |
 | Show all missions | List of all 48 missions (6 per page): area, rewards and optional goals; done = grey, current = green |
 | Mission text | Click a mission: full mission text from the game's script, area, rewards and optional goals; < > previous / next, BACK to the list |
@@ -149,7 +147,7 @@ Extra rewards for fighting – optional, no cheat: you earn them by playing.
 | Reward strength | OFF, LOW, NORMAL (default), HIGH |
 | Bounty stages | Kill 25 enemies (+15 per stage, max. 150) → skill points and XP (grows with the dragon's level) |
 | Challenges | Three at a time, one of each kind, with random level and reward (XP, skill points or crystals): **COMBO** (3 kills in 10 s / 5 in 15 s / 8 in 20 s), **NO HIT** (5 / 10 / 20 kills without taking damage), **STAR ENEMIES** (1 / 2 / 3 enemies with a star). A done challenge is replaced; **NEW** rerolls one, **RESET** starts over |
-| Progress display | Optional in game, with a message when something is done; six fixed places or dragged freely with the mouse while the menu is open; size 40 – 150 % |
+| Progress display | Optional in game, with a message when something is done; six fixed places or dragged freely with the mouse while the menu is open; size 40 – 150 %. Hidden while Dragon GFX hides the HUD |
 
 <p align="center"><img src="screenshots/scaleup_menu_bounty.png" width="500" alt="BOUNTY tab"></p>
 

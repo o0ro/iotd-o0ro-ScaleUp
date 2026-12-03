@@ -1,6 +1,14 @@
 # ScaleUp (scaleup.dll) – Changelog
 
 Quality-of-life mod for "The I of the Dragon" (no cheats). Menu as EmberSight panel "SCALEUP".
+## v0.11 – 2026-12-03
+- Mission texts are no longer part of the source (src\mistext.h removed): ScaleUp reads them on first use from the
+  game's own Data\Scripts\English\MainMission.dsc (log line "Missionstexte: n von 48"). Without the file the page shows a notice.
+
+## v0.10 – 2026-12-03
+- Buff and bounty display are hidden while dragon_gfx hides the game HUD (HUD key, photo mode; export DG_HudHidden,
+  dragon_gfx v1.25+). The example window while moving stays visible.
+
 ## v0.09 – 2026-12-03
 - Tab BUFFS: button MOVE WINDOW shows an example buff window (also without active buffs) while the menu is open;
   the buff window can be dragged with the mouse, the free position is saved ([Buffs] X/Y). < > switch back to fixed places.

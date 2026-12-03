@@ -15,7 +15,7 @@
  * buff display, EmberSight registration). The menu is an EmberSight panel (embersight.dll).
  *
  * Built without CRT: clang --target=i686-pc-windows-msvc, lld-link (see build.sh). */
-#define SU_VER "0.03"              /* in menu header and log; increase on every build */
+#define SU_VER "0.11"              /* in menu header and log; increase on every build */
 #define SU_DIR "scaleup-mod"       /* subfolder in InstallDir: scaleup.ini, scaleup.log, src */
 #define SU_KEY_DEF 0x7A            /* default menu key (single mode): F11 */
 
@@ -35,6 +35,7 @@ IMP UINT    WINAPI GetPrivateProfileIntA(const char*, const char*, int, const ch
 IMP BOOL    WINAPI WritePrivateProfileStringA(const char*, const char*, const char*, const char*);
 IMP HANDLE  WINAPI CreateFileA(const char*, DWORD, DWORD, void*, DWORD, DWORD, HANDLE);
 IMP BOOL    WINAPI WriteFile(HANDLE, const void*, DWORD, DWORD*, void*);
+IMP BOOL    WINAPI ReadFile(HANDLE, void*, DWORD, DWORD*, void*);
 IMP BOOL    WINAPI CloseHandle(HANDLE);
 IMP DWORD   WINAPI GetFileAttributesA(const char*);
 IMP DWORD   WINAPI GetCurrentProcessId(void);
@@ -153,6 +154,7 @@ static void stats_save(void)
     WritePrivateProfileStringA("Statistics", "Energy", b, g_ini);
 }
 
+static int g_bfx = -1, g_bfy = -1;   /* v0.09: free position of the buff display ([Buffs] X/Y, 1/1000, -1 = preset) */
 static void load_cfg(void)
 {
     cfg.key = ini_int("ScaleUp", "Key", SU_KEY_DEF);
@@ -166,10 +168,15 @@ static void load_cfg(void)
     cfg.buff = ini_int("Buffs", "Display", 1);
     cfg.bufpos = clampi(ini_int("Buffs", "Position", 0), NBP, 0);
     cfg.bufsz = clampi(ini_int("Buffs", "Size", 2), NBS, 2);
+    g_bfx = ini_int("Buffs", "X", -1); g_bfy = ini_int("Buffs", "Y", -1);   /* v0.09 */
+    if (g_bfx < 0 || g_bfx > 1000 || g_bfy < 0 || g_bfy > 1000) g_bfx = g_bfy = -1;
     if (!ini_int("Overlay", "TabOrder", 0)) {   /* v0.02: tab SPELLS removed (old 6 -> 0, old 7 EXTRA -> 6, old 8 DBG -> 7) */
         if (cfg.tab == 6) cfg.tab = 0; else if (cfg.tab >= 7) cfg.tab--;
         ini_set("Overlay", "Tab", cfg.tab); ini_set("Overlay", "TabOrder", 1);
         WritePrivateProfileStringA("Spells", 0, 0, g_ini); }
+    if (ini_int("Overlay", "TabOrder", 0) < 2) {   /* v0.04: new tab BOUNTY at 7, DBG moves to 8 */
+        if (cfg.tab == 7) cfg.tab = 8;
+        ini_set("Overlay", "Tab", cfg.tab); ini_set("Overlay", "TabOrder", 2); }
     cfg.dpd = clampi(ini_int("Difficulty", "DamageToPlayer", DIF1), NDIF, DIF1);
     cfg.dhp = clampi(ini_int("Difficulty", "EnemyHP", DIF1), NDIF, DIF1);
     cfg.das = clampi(ini_int("Difficulty", "EnemyAttackSpeed", DIF1), NDIF, DIF1);
@@ -180,6 +187,7 @@ static void load_cfg(void)
     cfg.lairsp = clampi(ini_int("Difficulty", "LairSpeed", 0), NLT, 0);
     g_dbglog = ini_int("Debug", "Log", 0);
 }
+static void bty_load(void);
 static void init_paths(void)
 {
     int i;
@@ -197,6 +205,7 @@ static void init_paths(void)
     }
     load_cfg();
     stats_load();
+    bty_load();
     logw("scaleup.dll v" SU_VER " geladen");
 }
 
@@ -363,6 +372,114 @@ static int ent_level(BYTE *e)   /* unit level U+0xE44 (1 = no star), U = [E+0xC4
     if (!rd(e + 0xC4, 4) || !(u = (BYTE *)P32(e, 0xC4)) || !rd(u + 0xE40, 0xC)) return 0;
     return (int)P32(u, 0xE44);
 }
+
+/* ---- v0.04: bounty + challenges. Kills come from hk_die, hits on the player from hk_udmg; rewards are queued
+   and paid in do_requests (game thread, outside Begin/EndScene) like the trainer does:
+   XP 0x43D000(E, float), character points P::Get 0x429680 / Set 0x4296B0, crystals P::AddMagicStone 0x429B80(type) ---- */
+enum { CH_COMBO, CH_CLEAN, CH_ELITE, NCHT };
+enum { RW_XP, RW_SP, RW_CRY, NRW };
+#define NCH 3
+static struct { int str, hud, pos, sz, fx, fy, stage, kills, done;   /* fx/fy: free position in 1/1000 of the screen, -1 = preset pos */ int ct[NCH], cl[NCH], cr[NCH], cp[NCH]; } bty;   /* str: 0 off, 1 low, 2 normal, 3 high */
+static DWORD g_ck[NCH][8];                  /* combo: times of the last kills, newest first */
+static int g_rw_xp, g_rw_sp, g_rw_cry;      /* pending rewards */
+static char g_bmsg[64]; static DWORD g_bmsgt;   /* HUD message shown until this tick */
+/* v0.06: EmberSight overlay mouse (render pixels) for dragging the bounty display */
+static int g_om, g_omx, g_omy, g_obtn, g_oover, g_orw, g_orh, g_bdrag, g_bprev, g_bdx, g_bdy;
+/* v0.09: buff display free position ([Buffs] X/Y, 1/1000, -1 = preset), example display while moving, press edge of the overlay mouse */
+static int g_bpv, g_opress, g_olast;
+static DWORD g_rnd;
+static int rnd(int n) { g_rnd = g_rnd * 1103515245u + 12345u; return (int)((g_rnd >> 16) % (DWORD)n); }
+static const struct { char n, t; } ch_combo[3] = { { 3, 10 }, { 5, 15 }, { 8, 20 } };   /* n kills within t seconds */
+static const char ch_clean[3] = { 5, 10, 20 }, ch_elite[3] = { 1, 2, 3 };   /* v0.05: star enemies are rare */
+static const short bty_pct[] = { 40, 50, 60, 70, 80, 100, 125, 150 };      /* size of the bounty display */
+#define NBTS 8
+static int ch_need(int i) { int l = bty.cl[i]; return bty.ct[i] == CH_COMBO ? ch_combo[l].n : bty.ct[i] == CH_CLEAN ? ch_clean[l] : ch_elite[l]; }
+static int bty_need(void) { int n = 25 + 15 * (bty.stage - 1); return n > 150 ? 150 : n; }
+static int plv(void) { int L = g_E ? ent_level(g_E) : 1; return L < 1 ? 1 : L > 50 ? 50 : L; }
+/* reward amount for a challenge of level d (0..2); points and crystals: low 1/1/2, normal 1/2/3, high 2/3/5 */
+static int rw_amount(int type, int d)
+{
+    int m = bty.str;
+    if (type == RW_XP) return 250 * (d + 1) * m * plv();
+    return ((d + 1) * m + 1) / 2;
+}
+static void rw_text(char *o, int type, int n)
+{
+    if (type == RW_XP) wsprintfA(o, "+%d XP", n);
+    else if (type == RW_SP) wsprintfA(o, n == 1 ? TR("+%d SKILLPUNKT", "+%d SKILL POINT") : TR("+%d SKILLPUNKTE", "+%d SKILL POINTS"), n);
+    else wsprintfA(o, n == 1 ? TR("+%d KRISTALL", "+%d CRYSTAL") : TR("+%d KRISTALLE", "+%d CRYSTALS"), n);
+}
+static void rw_add(int type, int n) { if (type == RW_XP) g_rw_xp += n; else if (type == RW_SP) g_rw_sp += n; else g_rw_cry += n; }
+static void bty_save(void)
+{
+    int i; char k[4];
+    ini_set("Bounty", "Stage", bty.stage); ini_set("Bounty", "Kills", bty.kills); ini_set("Bounty", "Done", bty.done);
+    for (i = 0; i < NCH; i++) { wsprintfA(k, "C%d", i + 1); ini_set("Bounty", k, bty.ct[i] + bty.cl[i] * 10 + bty.cr[i] * 100 + (bty.ct[i] == CH_COMBO ? 0 : bty.cp[i]) * 1000); }
+}
+static void ch_new(int i)
+{
+    int t, k;
+    for (;;) { t = rnd(NCHT); for (k = 0; k < NCH; k++) if (k != i && bty.ct[k] == t) break; if (k == NCH) break; }   /* one of each kind */
+    bty.ct[i] = t; bty.cl[i] = rnd(3); bty.cr[i] = rnd(NRW); bty.cp[i] = 0;
+    for (k = 0; k < 8; k++) g_ck[i][k] = 0;
+}
+static void bty_load(void)
+{
+    int i; char k[4];
+    g_rnd = GetTickCount();
+    bty.str = clampi(ini_int("Bounty", "Strength", 2), 4, 2); bty.hud = ini_int("Bounty", "HUD", 1);
+    bty.pos = clampi(ini_int("Bounty", "Position", cfg.bufpos ^ 1), NBP, cfg.bufpos ^ 1);   /* default: opposite of the buffs */
+    bty.sz = clampi(ini_int("Bounty", "Size", 4), NBTS, 4);
+    bty.fx = ini_int("Bounty", "X", -1); bty.fy = ini_int("Bounty", "Y", -1);
+    if (bty.fx < 0 || bty.fx > 1000 || bty.fy < 0 || bty.fy > 1000) bty.fx = bty.fy = -1;
+    bty.stage = ini_int("Bounty", "Stage", 1); if (bty.stage < 1) bty.stage = 1;
+    bty.kills = ini_int("Bounty", "Kills", 0); if (bty.kills < 0) bty.kills = 0;
+    bty.done = ini_int("Bounty", "Done", 0);
+    for (i = 0; i < NCH; i++) bty.ct[i] = -1;
+    for (i = 0; i < NCH; i++) {
+        int v; wsprintfA(k, "C%d", i + 1); v = ini_int("Bounty", k, -1);
+        if (v < 0 || v % 10 >= NCHT || v / 10 % 10 > 2 || v / 100 % 10 >= NRW) { ch_new(i); continue; }
+        bty.ct[i] = v % 10; bty.cl[i] = v / 10 % 10; bty.cr[i] = v / 100 % 10; bty.cp[i] = v / 1000;
+        if (bty.cp[i] >= ch_need(i)) bty.cp[i] = 0;
+    }
+}
+static int ch_combo_now(int i)   /* kills inside the combo window right now */
+{
+    DWORD now = GetTickCount(), w = (DWORD)ch_combo[bty.cl[i]].t * 1000; int k, c = 0;
+    for (k = 0; k < 8 && g_ck[i][k] && now - g_ck[i][k] <= w; k++) c++;
+    return c;
+}
+static void bty_msg(const char *head, const char *rw) { wsprintfA(g_bmsg, "%s: %s", head, rw); g_bmsgt = GetTickCount() + 5000; }
+static void bty_kill(BYTE *e)
+{
+    DWORD now = GetTickCount(); int i, n; char r[48];
+    if (!bty.str) return;
+    if (++bty.kills >= bty_need()) {
+        int sp = bty.str + 1, xp = 500 * bty.str * plv(); char r2[24];
+        g_rw_sp += sp; g_rw_xp += xp; bty.kills = 0; bty.stage++; bty.done++;
+        rw_text(r, RW_SP, sp); rw_text(r2, RW_XP, xp); scat(r, " "); scat(r, r2);
+        bty_msg(TR("BOUNTY ERFUELLT", "BOUNTY DONE"), r); bty_save();
+    }
+    for (i = 0; i < NCH; i++) {
+        int t = bty.ct[i], done = 0;
+        if (t == CH_COMBO) { int k; for (k = 7; k > 0; k--) g_ck[i][k] = g_ck[i][k - 1]; g_ck[i][0] = now; done = (bty.cp[i] = ch_combo_now(i)) >= ch_need(i); }
+        else if (t == CH_CLEAN || ent_level(e) >= 2) done = ++bty.cp[i] >= ch_need(i);
+        if (done) {
+            n = rw_amount(bty.cr[i], bty.cl[i]); rw_add(bty.cr[i], n); rw_text(r, bty.cr[i], n);
+            bty_msg(TR("CHALLENGE ERFUELLT", "CHALLENGE DONE"), r); bty.done++; ch_new(i); bty_save();
+        }
+    }
+}
+static void bty_hit(void) { int i; for (i = 0; i < NCH; i++) if (bty.ct[i] == CH_CLEAN) bty.cp[i] = 0; }
+static void bty_pay(void)   /* do_requests: pending rewards to the player */
+{
+    if (!(g_rw_xp || g_rw_sp || g_rw_cry) || !find_player() || !g_E) return;
+    if (g_rw_xp) ((void (__thiscall *)(void*, float))0x43D000)(g_E, (float)g_rw_xp);
+    if (g_rw_sp) ((void (__thiscall *)(void*, int))0x4296B0)(g_P, ((int (__thiscall *)(void*))0x429680)(g_P) + g_rw_sp);
+    while (g_rw_cry > 0) { ((void (__thiscall *)(void*, int))0x429B80)(g_P, 1 + rnd(3)); g_rw_cry--; }
+    g_rw_xp = g_rw_sp = 0;
+}
+
 /* damage to units: call 0x43CA9D (U::0x4221F0, return value = final damage) -> hk_udmg: only damage to the player */
 typedef float (__thiscall *PFN_UDMG)(void*, int, float, int, int, void*, int, int);
 static DWORD g_udmg_next = 0x4221F0;   /* v0.03: game or Roar Trainer (damage x / one hit) */
@@ -370,6 +487,7 @@ static float __fastcall hk_udmg(BYTE *u, void *edx, int a1, float a2, int a3, in
 {
     float r = ((PFN_UDMG)g_udmg_next)(u, a1, a2, a3, a4, att, a6, a7);
     if (u && u == g_U && r > 0 && cfg.dpd != DIF1) r *= dif_f[cfg.dpd] / 100.0f;
+    if (u && u == g_U && r > 0) bty_hit();
     return r;
 }
 /* XP reward: on death (0x446140) each living damage dealer gets its share via 0x4463F8 "call 0x43D000"
@@ -391,7 +509,7 @@ static void __fastcall hk_die(BYTE *e, void *edx)
 {
     BYTE *a = g_att; int i;
     for (i = 0; i < 16 && a && rd(a + 0x98, 4) && P32(a, 0x98); i++) a = (BYTE *)P32(a, 0x98);
-    if (a && g_E && a == g_E && e && e != g_E && rd(e + 0x120, 4) && P32(e, 0x120) != 1 && rd(e + 0xC4, 4) && P32(e, 0xC4)) g_st_kills++;
+    if (a && g_E && a == g_E && e && e != g_E && rd(e + 0x120, 4) && P32(e, 0x120) != 1 && rd(e + 0xC4, 4) && P32(e, 0xC4)) { g_st_kills++; bty_kill(e); }
     ((void (__thiscall *)(void*))0x440BC0)(e);
 }
 static int patch_kills(void)
@@ -499,7 +617,7 @@ static void tick(void)
     static DWORD lastt; DWORD now = GetTickCount(), dt = lastt ? now - lastt : 0;
     lastt = now;
     if (g_U && dt < 1000) g_st_ms += dt;                        /* play time only with a player */
-    if (now - g_st_saved > 15000) { g_st_saved = now; if (g_st_kills || g_st_souls || g_st_ms) stats_save(); }
+    if (now - g_st_saved > 15000) { g_st_saved = now; if (g_st_kills || g_st_souls || g_st_ms) stats_save(); if (bty.str) bty_save(); }
     lair_tick();
     if (!g_U) return;
     height_tick();
@@ -983,9 +1101,29 @@ static int buff_active(void)
     g_nbt = 0;
     return 0;
 }
+static int buff_pv(void) { return g_bpv && cfg.visible; }
+/* v0.09: preset or free position of the buff display; drag with the EmberSight overlay mouse (menu open) */
+static int g_fdrag, g_fdx, g_fdy;
+static void buff_place(int *px, int *py, int w, int h)
+{
+    int x, y, s = g_s, mx = -100000, my = 0, over;
+    if (g_bfx >= 0) { x = g_bfx * g_uw / 1000; y = g_bfy * g_uh / 1000; }
+    else { x = cfg.bufpos % 2 == 0 ? g_uw - w - 8 * s : 8 * s;
+           y = cfg.bufpos < 2 ? g_uh / 8 : cfg.bufpos < 4 ? (g_uh - h) / 2 : g_uh - h - g_uh / 8; }
+    if (g_om && g_orw > 0 && g_orh > 0) { mx = (int)(g_omx * g_gw / g_orw / g_k); my = (int)(g_omy * g_gh / g_orh / g_k); }
+    over = mx >= x && mx < x + w && my >= y && my < y + h;
+    if (g_om && g_obtn) {
+        if (!g_fdrag && g_opress && over && !g_oover) { g_fdrag = 1; g_fdx = mx - x; g_fdy = my - y; }
+        if (g_fdrag) { x = mx - g_fdx; y = my - g_fdy; }
+    } else if (g_fdrag) { g_fdrag = 0; ini_set("Buffs", "X", g_bfx); ini_set("Buffs", "Y", g_bfy); }
+    if (x > g_uw - w) x = g_uw - w; if (y > g_uh - h) y = g_uh - h; if (x < 0) x = 0; if (y < 0) y = 0;
+    if (g_fdrag) { g_bfx = x * 1000 / g_uw; g_bfy = y * 1000 / g_uh; }
+    if (g_om && (over || g_fdrag)) rect((float)(x - s), (float)(y - s), (float)(w + 2 * s), (float)(h + 2 * s), g_fdrag ? 0x80FFD060 : 0x50FFD060);
+    *px = x; *py = y;
+}
 static void buff_hud(void)
 {
-    BYTE *a; int n = buff_list(&a), i, j, k, rows = 0, s = g_s, lh, pad, rh, w, h, x, y, mg = 8 * s;
+    BYTE *a; int n = buff_list(&a), i, j, k, rows = 0, s = g_s, lh, pad, rh, w, h, x, y;
     int idx[32], slot[32]; char l[24];
     if (g_btU != g_U) { g_nbt = 0; g_btU = g_U; }
     { DWORD now = GetTickCount(), dms = now - g_btick; float d = 0; int c = 0;   /* estimate the time unit from the decrease */
@@ -1043,8 +1181,7 @@ static void buff_hud(void)
         per = (nr + cols - 1) / cols;
         { int os = g_s; g_s = ss; s = ss;
           cw = 24 * 6 * s + 2 * pad; w = cols * cw; h = per * rh + 2 * pad - 2 * s;
-          x = cfg.bufpos % 2 == 0 ? g_uw - w - mg : mg;
-          y = cfg.bufpos < 2 ? g_uh / 8 : cfg.bufpos < 4 ? (g_uh - h) / 2 : g_uh - h - g_uh / 8;
+          buff_place(&x, &y, w, h);
           rect((float)x, (float)y, (float)w, (float)h, 0x90000000);
           for (j = 0; j < nr; j++) {
               int k = rk[j]; float t = PF(a + idx[k] * 0x18, 4), mx = g_bt[slot[k]].mx;
@@ -1057,6 +1194,19 @@ static void buff_hud(void)
               rect((float)(xx + pad), (float)(yy + 8 * s), bw * (mx > 0 ? (t < mx ? t / mx : 1) : 1), (float)(2 * s), sec <= 10 ? 0xFFFF7050 : 0xFF60C0FF);
           }
           g_s = os; }
+    }
+    if (!rows && buff_pv()) {   /* v0.09: example while moving the window */
+        static const char *const en[2][2] = { { "BEISPIEL-BUFF", "BEISPIEL-DEBUFF" }, { "EXAMPLE BUFF", "EXAMPLE DEBUFF" } };
+        int cw, bw; pad = 3 * s; rh = 10 * s + 4 * s; cw = 24 * 6 * s + 2 * pad; bw = cw - 2 * pad; w = cw; h = 2 * rh + 2 * pad - 2 * s;
+        buff_place(&x, &y, w, h);
+        rect((float)x, (float)y, (float)w, (float)h, 0x90000000);
+        for (j = 0; j < 2; j++) {
+            int yy = y + pad + j * rh; const char *tl = j ? "8 S" : "1:30";
+            text(x + pad, yy, en[g_en][j], 0xFFFFE0A0);
+            text(x + cw - pad - slen(tl) * 6 * s, yy, tl, j ? 0xFFFF7050 : 0xFFFFFFFF);
+            rect((float)(x + pad), (float)(yy + 8 * s), (float)bw, (float)(2 * s), 0x50FFFFFF);
+            rect((float)(x + pad), (float)(yy + 8 * s), (float)(j ? bw / 5 : bw * 3 / 4), (float)(2 * s), j ? 0xFFFF7050 : 0xFF60C0FF);
+        }
     }
     for (i = j = 0; i < g_nbt; i++) if (g_bt[i].seen) g_bt[j++] = g_bt[i];   /* forget expired ones */
     g_nbt = j;
@@ -1224,30 +1374,241 @@ static void tab_buffs(int x, int y, int w)
     na_line(x, &y, -1);
     n = toggle(x, y, w, TR("RESTZEITEN IM SPIEL ANZEIGEN", "SHOW REMAINING TIMES IN GAME"), cfg.buff); if (n != cfg.buff) { cfg.buff = n; ini_set("Buffs", "Display", n); }
     y += lh + 3 * s;
-    if (button(x, y, bw, lh, "<", 1)) { cfg.bufpos = (cfg.bufpos + NBP - 1) % NBP; ini_set("Buffs", "Position", cfg.bufpos); }
-    wsprintfA(l, "POSITION: %s", buf_posn[cfg.bufpos]); text(x + (w - slen(l) * 6 * s) / 2, y + 2 * s, l, 0xFFFFFFFF);
-    if (button(x + w - bw, y, bw, lh, ">", 1)) { cfg.bufpos = (cfg.bufpos + 1) % NBP; ini_set("Buffs", "Position", cfg.bufpos); }
+    {   /* v0.09: < > = fixed places (also leaves a dragged position) */
+        int fr = g_bfx >= 0, np = -1;
+        if (button(x, y, bw, lh, "<", 1)) np = fr ? cfg.bufpos : (cfg.bufpos + NBP - 1) % NBP;
+        if (fr) scpy(l, TR("POSITION: FREI (MIT MAUS GEZOGEN)", "POSITION: FREE (DRAGGED)")); else wsprintfA(l, "POSITION: %s", buf_posn[cfg.bufpos]);
+        text(x + (w - slen(l) * 6 * s) / 2, y + 2 * s, l, 0xFFFFFFFF);
+        if (button(x + w - bw, y, bw, lh, ">", 1)) np = fr ? cfg.bufpos : (cfg.bufpos + 1) % NBP;
+        if (np >= 0) { cfg.bufpos = np; g_bfx = g_bfy = -1; ini_set("Buffs", "Position", np); ini_set("Buffs", "X", -1); ini_set("Buffs", "Y", -1); }
+    }
     y += lh + 4 * s;
+    if (button(x, y, w, lh + 2 * s, g_bpv ? TR("VERSCHIEBEN BEENDEN", "STOP MOVING")
+                                          : TR("FENSTER VERSCHIEBEN (BEISPIEL ANZEIGEN)", "MOVE WINDOW (SHOW EXAMPLE)"), g_U != 0)) g_bpv = !g_bpv;
+    y += lh + 4 * s;
+    if (g_bpv) { text(x, y, TR("BUFF-FENSTER IM SPIEL MIT DER MAUS ZIEHEN.", "DRAG THE BUFF WINDOW IN GAME WITH THE MOUSE."), 0xFF60C0FF); y += lh + 2 * s; }
     wsprintfA(l, TR("GROESSE: %d%%", "SIZE: %d%%"), buf_pct[cfg.bufsz]); text(x, y, l, 0xFFFFFFFF);
     cfg.bufsz = slider(4096, sx, y + 3 * s, sw, NBS, cfg.bufsz); y += lh + 6 * s;
     text(x, y, TR("ZEIGT EIGENE BUFFS UND DEBUFFS MIT RESTZEIT UND BALKEN.", "SHOWS OWN BUFFS AND DEBUFFS WITH TIME LEFT AND BAR."), 0xFF707070);
 }
-static void tab_world(int x, int y, int w, int ingame)
+/* ---- v0.07: tab MISSION. Mission list from Data\Scripts\English\MainMission.dsc (claude\analyse\missionen.md):
+   the script has no real bonus system; "bonus" = optional goals and conditional extra rewards ---- */
+static const struct { const char *name, *area, *rw[2], *bn[2]; } mis[] = {
+    { "TUTORIAL: REACH LEVEL 4", "MEDITERRANO", { "1000 XP (NUR WENN STUFE < 4 AM ENDE)", "1000 XP (ONLY IF LEVEL < 4 AT THE END)" }, { "KRISTALLE SAMMELN (OHNE BELOHNUNG)", "COLLECT CRYSTALS (NO REWARD)" } },
+    { "GOLDEN WOODS ARRIVAL", "GOLDEN WOODS", { 0, 0 }, { 0, 0 } },
+    { "GOLDEN WOODS LAIRS", "GOLDEN WOODS", { 0, 0 }, { 0, 0 } },
+    { "HOLE: TOKOLOSH ARTIFACT", "HOLE", { "+1 ZAUBERPLATZ, 3000 XP", "+1 SPELL SLOT, 3000 XP" }, { 0, 0 } },
+    { "HOLE: ENERGY PILLAR TOWN", "HOLE", { 0, 0 }, { 0, 0 } },
+    { "NORTH STAR: UPGRADE ARTIFACT", "NORTH STAR", { 0, 0 }, { 0, 0 } },
+    { "NORTH STAR: TOWN LEVEL 3", "NORTH STAR", { 0, 0 }, { "ZWISCHENZIEL: METEORSTEIN ZERSTOEREN", "STEP: DESTROY THE METEOR STONE" } },
+    { "QUINGOR IN MEDITERRANO", "MEDITERRANO", { "6000 XP", "6000 XP" }, { "ARTEFAKT VON QUINGOR HOLEN", "TAKE QUINGOR'S ARTIFACT" } },
+    { "HOLE: REPAIR TOWN", "HOLE", { 0, 0 }, { "STADT AUF STUFE 3 (OHNE BELOHNUNG)", "TOWN TO LEVEL 3 (NO REWARD)" } },
+    { "FERRA: REGIMENT SCOUT", "FERRA", { 0, 0 }, { 0, 0 } },
+    { "FERRA: ACADEMY TOWN LEVEL 4", "FERRA", { 0, 0 }, { 0, 0 } },
+    { "DESTROY THE EVIL TOWER", "FERRA", { "BEIM START: ZAUBER LONGSTAR (JE NACH DRACHENFARBE)", "AT START: SPELL LONGSTAR (BY DRAGON COLOUR)" }, { 0, 0 } },
+    { "TOWER ARTIFACT TO ALTAR", "FERRA", { 0, 0 }, { 0, 0 } },
+    { "ROCKWOOD: ROADRUNNER", "ROCKWOOD", { "BEIM START: ZAUBER INSTANTRETURN", "AT START: SPELL INSTANTRETURN" }, { 0, 0 } },
+    { "ROCKWOOD: TOWN LEVEL 3", "ROCKWOOD", { 0, 0 }, { 0, 0 } },
+    { "ROCKWOOD: NIGHT ATTACK", "ROCKWOOD", { 0, 0 }, { 0, 0 } },
+    { "SINISTER WINGS CIRCLE", "ROCKWOOD", { 0, 0 }, { 0, 0 } },
+    { "ROADRUNNER TO ALTAR", "ROCKWOOD", { 0, 0 }, { 0, 0 } },
+    { "WONDERLAND ARRIVAL", "WONDERLAND", { 0, 0 }, { 0, 0 } },
+    { "FIND THE MAD HUNTER", "WONDERLAND", { 0, 0 }, { 0, 0 } },
+    { "DESTROY THE DARK BUILDING", "WONDERLAND", { "ZAUBER DETECTMISSION", "SPELL DETECTMISSION" }, { 0, 0 } },
+    { "WONDERLAND: FREE TOWN", "WONDERLAND", { 0, 0 }, { 0, 0 } },
+    { "WONDERLAND: CLEAR LAIRS", "WONDERLAND", { 0, 0 }, { 0, 0 } },
+    { "FIND THE HUNTER", "WONDERLAND", { 0, 0 }, { 0, 0 } },
+    { "MAGIC KEY", "WONDERLAND", { "ALLE LAIRS WERDEN VERBRANNT", "ALL LAIRS ARE INCINERATED" }, { 0, 0 } },
+    { "DEFEND WONDERLAND TOWN", "WONDERLAND", { 0, 0 }, { 0, 0 } },
+    { "EARTHSKULL: CARAVAN ESCORT", "EARTHSKULL", { "1 UEBERLEBT: DETECTMONSTERS, 2: + 10000 XP", "1 SURVIVES: DETECTMONSTERS, 2: + 10000 XP" }, { "BEIDE SIMORUNS AM LEBEN HALTEN", "KEEP BOTH SIMORUNS ALIVE" } },
+    { "EARTHSKULL: TOWN LEVEL 5", "EARTHSKULL", { 0, 0 }, { 0, 0 } },
+    { "FOREST: CARAVAN INTERCEPT", "FOREST", { 0, 0 }, { "VOR DER STADT ABFANGEN (SONST 4 TUERME)", "STOP IT BEFORE THE TOWN (ELSE 4 TOWERS)" } },
+    { "FOREST: DESTROY ENEMY TOWN", "FOREST", { 0, 0 }, { 0, 0 } },
+    { "FOREST: TOWN LEVEL 5", "FOREST", { 0, 0 }, { 0, 0 } },
+    { "DEMONIC WIZARDS", "FOREST", { 0, 0 }, { "ZEALOTS VERSCHONEN (OHNE BELOHNUNG)", "SPARE THE ZEALOTS (NO REWARD)" } },
+    { "GOLDEN WOODS: RAZE TOWN", "GOLDEN WOODS", { 0, 0 }, { 0, 0 } },
+    { "CLEAR OUR AREAS", "9 GEBIETE / AREAS", { 0, 0 }, { 0, 0 } },
+    { "TERRA: GENERATORS", "TERRA", { 0, 0 }, { 0, 0 } },
+    { "TERRA: TOWN LEVEL 6", "TERRA", { 0, 0 }, { 0, 0 } },
+    { "ZEALOT ESCORT TO CRIMEA", "TERRA, CRIMEA", { 0, 0 }, { 0, 0 } },
+    { "DESTROY KHARARR'S TOWER", "CRIMEA", { 0, 0 }, { 0, 0 } },
+    { "RETURN THE HERO TO TERRA", "TERRA", { 0, 0 }, { 0, 0 } },
+    { "PURGE TERRA OF MONSTERS", "TERRA", { "BEIM START: 20000 XP", "AT START: 20000 XP" }, { 0, 0 } },
+    { "CRIMEA: TOWN + LAIRS", "CRIMEA", { 0, 0 }, { 0, 0 } },
+    { "STAR OF HEALTH", "CRIMEA", { "25000 XP (STERN LEBT), 15000 XP (KINDJAL LEBT)", "25000 XP (STAR ALIVE), 15000 XP (KINDJAL ALIVE)" }, { "STERN UND KINDJAL RETTEN", "SAVE THE STAR AND KINDJAL" } },
+    { "CRIMEA: TOWN LEVEL 5", "CRIMEA", { 0, 0 }, { 0, 0 } },
+    { "TURF: TOWN LEVEL 6", "TURF", { 0, 0 }, { 0, 0 } },
+    { "SKARBORR: OPEN FIGHT", "TURF", { 0, 0 }, { 0, 0 } },
+    { "FOLLOW SKARBORR", "TURF, GERRA", { 0, 0 }, { 0, 0 } },
+    { "KILL SKARBORR", "GERRA", { 0, 0 }, { 0, 0 } },
+    { "FINAL THANKS", "-", { 0, 0 }, { 0, 0 } },
+};
+#define NMIS ((int)(sizeof(mis) / sizeof(mis[0])))
+/* beginning of each SetMissionDescription text -> mission number (1-based); 'has' = must also contain */
+static const struct { char nr; const char *key, *has; } mis_keys[] = {
+    { 1, "Kill as many monsters and destroy as man", 0 }, { 2, "Use your map to travel to Golden Woods", 0 },
+    { 3, "Destroy all the lairs in this area and re", 0 }, { 4, "Travel to Hole, kill the evil Tokolosh", 0 },
+    { 5, "Find the Energy Pillar in the Hole area", 0 }, { 6, "Travel to North Star and recover the tow", 0 },
+    { 7, "Build a town in North Star, upgrade it", 0 }, { 8, "Fly to Mediterrano and try to defeat", 0 },
+    { 9, "Repair and, if you can, upgrade the town", 0 }, { 10, "Try to discover what happened to the regi", 0 },
+    { 11, "Build a town, upgrade it to level 4", 0 }, { 12, "Destroy the evil tower, grab an artifact", 0 },
+    { 13, "Get the artifact from the evil tower you", 0 }, { 13, "There is no Magic Academy in the town yet", 0 },
+    { 14, "The King believes that the peaceful", 0 }, { 15, "First of all we need a town so that you", 0 },
+    { 16, "Skarborr has prepared an assault", 0 }, { 16, "Survive the night and protect the town", 0 },
+    { 17, "SinisterWings have pooled their magic", 0 }, { 18, "Upgrade a town to the fourth level", 0 },
+    { 18, "Bring a live Roadrunner to the", 0 }, { 19, "Check out the Wonderland area", 0 },
+    { 20, "Find the 'mad hunter'", 0 }, { 21, "Some kind of evil magic has enslaved", 0 },
+    { 22, "Get away! Get away!", 0 }, { 23, "Free Wonderland of lairs and monsters", 0 },
+    { 24, "Find the hunter - he has", 0 }, { 25, "Get the Magic Key from a place", 0 },
+    { 26, "Defend the local town and clean the area", 0 }, { 27, "Protect the caravan marching through Earth", 0 },
+    { 28, "Upgrade the town in Earthskull to level 5", 0 }, { 29, "A caravan carrying something evil", 0 },
+    { 30, "Destroy the enemy town", 0 }, { 31, "Build and upgrade this town to level 5", 0 },
+    { 32, "Kill all three Demonic Wizards", 0 }, { 32, "The Zealots are free now", 0 },
+    { 33, "Help our army, led by Pardis", 0 }, { 34, "Clean all the areas that we control", 0 },
+    { 35, "The warlord and a couple of his best", 0 }, { 36, "To clone Maloriks the magicians", 0 },
+    { 37, "Take one of the Zealots from Terra", 0 }, { 38, "Destroy Khararr's tower", 0 },
+    { 39, "Return our hero to Terra", 0 }, { 40, "Purge Terra of monsters", 0 },
+    { 43, "Build a level 5 town in Crimea", "to prepare for" }, { 41, "Build a level 5 town in Crimea", 0 },
+    { 42, "The hunter Kindjal, is in serious trouble", 0 }, { 44, "Fly to the Turf and build a level 6 town", 0 },
+    { 45, "Here he is: Skarborr himself", 0 }, { 46, "Follow Skarborr into the Portal", 0 },
+    { 47, "Save the world. Kill Scharborr", 0 }, { 48, "Thanks for saving everything", 0 },
+};
+static int wsp(char c) { return c == ' ' || c == '\t' || c == '\n' || c == '\r'; }
+static int lc(char c) { return c >= 'A' && c <= 'Z' ? c + 32 : c; }
+static int mis_pre(const char *t, const char *k)   /* t starts with k; whitespace runs count as one space */
+{
+    while (*k) {
+        if (wsp(*k)) { if (!wsp(*t)) return 0; while (wsp(*t)) t++; while (wsp(*k)) k++; continue; }
+        if (lc(*t) != lc(*k)) return 0; t++; k++;
+    }
+    return 1;
+}
+static int mis_has(const char *t, const char *k) { int i; for (i = 0; t[i] && i < 2000; i++) if (mis_pre(t + i, k)) return 1; return 0; }
+static int mis_find(const char *t)   /* 0 = unknown */
+{
+    int i; while (wsp(*t)) t++;
+    for (i = 0; i < (int)(sizeof(mis_keys) / sizeof(mis_keys[0])); i++)
+        if (mis_pre(t, mis_keys[i].key) && (!mis_keys[i].has || mis_has(t, mis_keys[i].has))) return mis_keys[i].nr;
+    return 0;
+}
+static int g_mlist, g_mfirst = -1, g_msel = -1;   /* list of all missions shown, first entry, opened entry (v0.08) */
+/* v0.11: full mission texts are read at run time from the game's own script (no game text in the source):
+   Data\Scripts\English\MainMission.dsc, every SetMissionDescription("...") string; "\" + line end = continuation.
+   Each string is matched with mis_find; the first string of a mission is its text. */
+static char g_dsc[160000], g_mtpool[40000]; static const char *g_mtxt[48]; static int g_mtload;   /* 0 = not tried, 1 = ok, -1 = failed */
+static void mis_load(void)
+{
+    char fn[300]; HANDLE f; DWORD n = 0; int i, used = 0, found = 0; const char *tag = "SetMissionDescription(\"";
+    g_mtload = -1;
+    scpy(fn, g_dir); scat(fn, "Data\\Scripts\\English\\MainMission.dsc");
+    f = CreateFileA(fn, 0x80000000 /*GENERIC_READ*/, 1, 0, 3 /*OPEN_EXISTING*/, 0x80, 0);
+    if (f == (HANDLE)-1) { logw("Missionstexte: MainMission.dsc nicht gefunden"); return; }
+    if (!ReadFile(f, g_dsc, sizeof(g_dsc) - 1, &n, 0)) n = 0;
+    CloseHandle(f); g_dsc[n] = 0;
+    for (i = 0; i < (int)n; i++) {
+        int k = 0, nr; char *o = g_mtpool + used, *p;
+        while (tag[k] && g_dsc[i + k] == tag[k]) k++;
+        if (tag[k]) continue;
+        p = g_dsc + i + k;
+        while (*p && *p != '"' && (int)(o - g_mtpool) < (int)sizeof(g_mtpool) - 2) {
+            if (*p == '\\') { char *q = p + 1; while (*q == ' ' || *q == '\t' || *q == '\r') q++;
+                if (*q == '\n') { p = q + 1; while (*p == ' ' || *p == '\t') p++; if (o > g_mtpool + used && o[-1] != ' ') *o++ = ' '; continue; }
+                p++; if (*p) *o++ = *p++; continue; }
+            if (wsp(*p)) { if (o > g_mtpool + used && o[-1] != ' ') *o++ = ' '; p++; continue; }
+            *o++ = *p++;
+        }
+        *o++ = 0; i = (int)(p - g_dsc);
+        nr = mis_find(g_mtpool + used);
+        if (nr > 0 && nr <= 48 && !g_mtxt[nr - 1]) { g_mtxt[nr - 1] = g_mtpool + used; used = (int)(o - g_mtpool); found++; }
+    }
+    { char b[64]; wsprintfA(b, "Missionstexte: %d von 48 aus MainMission.dsc", found); logw(b); }
+    if (found) g_mtload = 1;
+}
+static const char *mis_text(int i)
+{
+    if (!g_mtload) mis_load();
+    return i >= 0 && i < 48 && g_mtxt[i] ? g_mtxt[i] : TR("(TEXT NICHT GEFUNDEN - DATA\\SCRIPTS\\ENGLISH\\MAINMISSION.DSC)", "(TEXT NOT FOUND - DATA\\SCRIPTS\\ENGLISH\\MAINMISSION.DSC)");
+}
+static void wrap_text(int x, int *y, int w, const char *p, int maxl, DWORD c)   /* word wrap, max. maxl lines */
+{
+    char l[112]; int cpl = w / (6 * g_s), nl = 0, i;
+    if (cpl > 110) cpl = 110;
+    while (*p && nl < maxl) {
+        int n = 0, br = -1;
+        while (wsp(*p)) p++;
+        while (p[n] && n < cpl) { if (p[n] == ' ') br = n; n++; }
+        if (p[n] && br > 0) n = br;
+        for (i = 0; i < n; i++) l[i] = p[i]; l[n] = 0;
+        text(x, *y + 2 * g_s, l, c); *y += 10 * g_s; nl++; p += n;
+    }
+}
+static void mis_line(int x, int *y, int w, const char *lbl, const char *v, DWORD c)
+{
+    char l[112]; int cpl = w / (6 * g_s); if (cpl > 110) cpl = 110;
+    wsprintfA(l, "%s %s", lbl, v); l[cpl] = 0; text(x, *y + 2 * g_s, l, c); *y += 10 * g_s;
+}
+static void tab_mislist(int x, int y, int w, int h, int cur)
+{
+    char l[112]; int s = g_s, lh = 10 * s, bw = 4 * 6 * s, y1 = y + h - 2 * lh, i, n = 0, step = 6;
+    if (g_mfirst < 0) g_mfirst = cur > 2 ? cur - 2 : 0;
+    if (button(x, y, 14 * 6 * s, lh, TR("ZURUECK", "BACK"), 1)) { g_mlist = 0; return; }
+    if (button(x + w - 2 * bw - 2 * s, y, bw, lh, "<", g_mfirst > 0)) { g_mfirst -= step; if (g_mfirst < 0) g_mfirst = 0; }
+    if (button(x + w - bw, y, bw, lh, ">", g_mfirst + step < NMIS)) g_mfirst += step;
+    wsprintfA(l, TR("ALLE MISSIONEN %d-%d / %d", "ALL MISSIONS %d-%d / %d"), g_mfirst + 1, g_mfirst + step < NMIS ? g_mfirst + step : NMIS, NMIS);
+    text(x + (w - slen(l) * 6 * s) / 2, y + 2 * s, l, 0xFFFFB060);
+    y += lh + 6 * s;
+    for (i = g_mfirst; i < NMIS && n < step && y < y1; i++, n++) {
+        DWORD c = i + 1 == cur ? 0xFF80FF80 : cur && i + 1 < cur ? 0xFF808080 : 0xFFFFFFFF;
+        wsprintfA(l, "%d. %s (%s)%s", i + 1, mis[i].name, mis[i].area, i + 1 == cur ? TR("  < AKTUELL", "  < CURRENT") : "");
+        if (hit(x, y, w, lh)) { rect((float)x, (float)y, (float)w, (float)lh, 0x40FFD060); if (g_click) g_msel = i; }   /* v0.08: open the text */
+        text(x, y + 2 * s, l, c); y += lh;
+        if (mis[i].rw[0]) mis_line(x + 12 * s, &y, w - 12 * s, TR("BELOHNUNG:", "REWARD:"), mis[i].rw[g_en], 0xFFFFE0A0);
+        if (mis[i].bn[0]) mis_line(x + 12 * s, &y, w - 12 * s, TR("ZUSATZ:", "EXTRA:"), mis[i].bn[g_en], 0xFF60C0FF);
+        y += 3 * s;
+    }
+    text(x, y1 + lh, TR("MISSION ANKLICKEN = TEXT. GRAU = ERLEDIGT, GRUEN = AKTUELL.",
+                        "CLICK A MISSION = TEXT. GREY = DONE, GREEN = CURRENT."), 0xFF909090);
+}
+static void tab_mistext(int x, int y, int w, int cur)   /* v0.08: one mission with its full text */
+{
+    char l[112]; int s = g_s, lh = 10 * s, bw = 4 * 6 * s, i = g_msel;
+    if (button(x, y, 14 * 6 * s, lh, TR("ZURUECK", "BACK"), 1)) { g_msel = -1; return; }
+    if (button(x + w - 2 * bw - 2 * s, y, bw, lh, "<", i > 0)) g_msel = --i;
+    if (button(x + w - bw, y, bw, lh, ">", i + 1 < NMIS)) g_msel = ++i;
+    y += lh + 6 * s;
+    wsprintfA(l, "%d. %s%s", i + 1, mis[i].name, i + 1 == cur ? TR("  (AKTUELL)", "  (CURRENT)") : "");
+    sect(x, &y, w, l);
+    wsprintfA(l, TR("GEBIET: %s", "AREA: %s"), mis[i].area); text(x, y + 2 * s, l, 0xFFFFFFFF); y += lh + 4 * s;
+    wrap_text(x, &y, w, mis_text(i), 12, 0xFFFFE0A0);
+    y += 6 * s;
+    sect(x, &y, w, TR("ZUSATZZIELE UND BELOHNUNGEN", "EXTRA GOALS AND REWARDS"));
+    if (mis[i].rw[0]) mis_line(x, &y, w, TR("BELOHNUNG:", "REWARD:"), mis[i].rw[g_en], 0xFFFFE0A0);
+    if (mis[i].bn[0]) mis_line(x, &y, w, TR("ZUSATZ:", "EXTRA:"), mis[i].bn[g_en], 0xFF60C0FF);
+    if (!mis[i].rw[0] && !mis[i].bn[0]) { text(x, y + 2 * s, TR("KEINE.", "NONE."), 0xFF909090); y += lh; }
+    y += 6 * s;
+    text(x, y, TR("TEXT AUS DEM MISSIONSSKRIPT (ENGLISCH); IM SPIEL KANN ES ZWISCHENSTAENDE GEBEN.",
+                  "TEXT FROM THE MISSION SCRIPT; THE GAME MAY SHOW INTERMEDIATE STEPS."), 0xFF909090);
+}
+static void tab_world(int x, int y, int w, int h, int ingame)
 {
     /* SetMissionDescription -> string [App+0x5C]+0x39A0; SetTargetArea -> [App+0x1C]+0x6C count, +0x78 array (read only) */
-    char l[96]; int s = g_s, lh = 10 * s, cpl = w / (6 * s), nl = 0, i, nta;
+    char l[96]; int s = g_s, lh = 10 * s, cpl = w / (6 * s), nl = 0, i, nta, cur = 0;
     BYTE *ui, *wd, **ta; const char *mt = 0, *ar = ingame ? cur_area() : 0;
-    sect(x, &y, w, TR("AKTUELLER AUFTRAG", "CURRENT MISSION"));
     if (ingame && g_app && (ui = (BYTE *)P32(g_app, 0x5C)) && rd(ui + 0x39A0, 4) && (mt = (const char *)P32(ui, 0x39A0)) && !rd(mt, 1)) mt = 0;
+    if (mt && *mt) cur = mis_find(mt);
+    if (g_mlist && g_msel >= 0 && g_msel < NMIS) { tab_mistext(x, y, w, cur); return; }
+    if (g_mlist) { tab_mislist(x, y, w, h, cur); return; }
+    if (cur) { wsprintfA(l, TR("AKTUELLER AUFTRAG: %d. %s", "CURRENT MISSION: %d. %s"), cur, mis[cur - 1].name); sect(x, &y, w, l); }
+    else sect(x, &y, w, TR("AKTUELLER AUFTRAG", "CURRENT MISSION"));
     if (mt && *mt) {
         const char *p = mt; if (cpl > 78) cpl = 78;
-        while (*p && nl < 8) {
+        while (*p && nl < 6) {
             int n2 = 0, br = -1;
             while (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t') p++;
             while (p[n2] && p[n2] != '\n' && p[n2] != '\r' && n2 < cpl) { if (p[n2] == ' ') br = n2; n2++; }
             if (p[n2] && p[n2] != '\n' && p[n2] != '\r' && br > 0) n2 = br;
             for (i = 0; i < n2; i++) l[i] = p[i] == '\t' ? ' ' : p[i]; l[n2] = 0;
-            if (nl == 7 && p[n2]) { if (n2 > 3) { l[n2 - 3] = '.'; l[n2 - 2] = '.'; l[n2 - 1] = '.'; } }
+            if (nl == 5 && p[n2]) { if (n2 > 3) { l[n2 - 3] = '.'; l[n2 - 2] = '.'; l[n2 - 1] = '.'; } }
             text(x, y + 2 * s, l, 0xFFFFE0A0); y += lh; nl++; p += n2;
         }
     } else { text(x, y + 2 * s, ingame ? TR("KEIN AUFTRAG", "NO MISSION") : TR("KEIN SPIELER AKTIV", "NO PLAYER ACTIVE"), 0xFF909090); y += lh; }
@@ -1262,7 +1623,17 @@ static void tab_world(int x, int y, int w, int ingame)
         if (here && lp < 66) wsprintfA(b + lp, "%s", TR(" (HIER)", " (HERE)"));
         text(x, y + 2 * s, b, here ? 0xFF80FF80 : 0xFFFFFFFF); y += lh;
     } else if (ingame) { text(x, y + 2 * s, TR("ZIELGEBIET: -", "TARGET AREA: -"), 0xFF909090); y += lh; }
-    if (ar) { char t[40]; wsprintfA(t, "%.30s", ar); wsprintfA(l, TR("JETZT IN: %s", "NOW IN: %s"), t); text(x, y + 2 * s, l, 0xFF909090); }
+    if (ar) { char t[40]; wsprintfA(t, "%.30s", ar); wsprintfA(l, TR("JETZT IN: %s", "NOW IN: %s"), t); text(x, y + 2 * s, l, 0xFF909090); y += lh; }
+    y += 6 * s;
+    sect(x, &y, w, TR("ZUSATZZIELE UND BELOHNUNGEN", "EXTRA GOALS AND REWARDS"));
+    if (cur) {
+        int any = 0;
+        if (mis[cur - 1].rw[0]) { mis_line(x, &y, w, TR("BELOHNUNG:", "REWARD:"), mis[cur - 1].rw[g_en], 0xFFFFE0A0); any = 1; }
+        if (mis[cur - 1].bn[0]) { mis_line(x, &y, w, TR("ZUSATZ:", "EXTRA:"), mis[cur - 1].bn[g_en], 0xFF60C0FF); any = 1; }
+        if (!any) { text(x, y + 2 * s, TR("KEINE ZUSATZZIELE ODER BELOHNUNGEN IN DIESER MISSION.", "NO EXTRA GOALS OR REWARDS IN THIS MISSION."), 0xFF909090); y += lh; }
+    } else { text(x, y + 2 * s, mt && *mt ? TR("MISSION NICHT ERKANNT.", "MISSION NOT RECOGNISED.") : "-", 0xFF909090); y += lh; }
+    y += 6 * s;
+    if (button(x, y, 24 * 6 * s, lh + 2 * s, TR("ALLE MISSIONEN ANZEIGEN", "SHOW ALL MISSIONS"), 1)) { g_mlist = 1; g_mfirst = -1; g_msel = -1; }
 }
 /* ---- profiles (all ScaleUp switches and sliders) in [Profile1..4] ---- */
 #define NPROF 4
@@ -1331,6 +1702,95 @@ static void tab_extra(int x, int y, int w)
     y += lh + 4 * s;
     text(x, y, TR("KILLS: TOD DURCH DRACHEN-SCHADEN. EIGENE ZAEHLUNG (SCALEUP.INI).", "KILLS: DEATH BY DRAGON DAMAGE. OWN COUNT (SCALEUP.INI)."), 0xFF707070);
 }
+/* ---- v0.04: bounty tab + HUD ---- */
+static void ch_label(int i, char *o)
+{
+    int n = ch_need(i);
+    if (bty.ct[i] == CH_COMBO) wsprintfA(o, TR("COMBO: %d/%d KILLS IN %d S", "COMBO: %d/%d KILLS IN %d S"), ch_combo_now(i), n, ch_combo[bty.cl[i]].t);
+    else if (bty.ct[i] == CH_CLEAN) wsprintfA(o, TR("OHNE TREFFER: %d/%d KILLS", "NO HIT: %d/%d KILLS"), bty.cp[i], n);
+    else wsprintfA(o, TR("STERN-GEGNER: %d/%d", "STAR ENEMIES: %d/%d"), bty.cp[i], n);
+}
+static void bty_bar(int x, int y, int w, int v, int n, DWORD c)
+{
+    rect((float)x, (float)y, (float)w, (float)(2 * g_s), 0x50FFFFFF);
+    rect((float)x, (float)y, (float)(n > 0 ? w * (v < n ? v : n) / n : 0), (float)(2 * g_s), c);
+}
+static void tab_bounty(int x, int y, int w)
+{
+    static const char *const sn[2][4] = { { "AUS", "GERING", "NORMAL", "HOCH" }, { "OFF", "LOW", "NORMAL", "HIGH" } };
+    char l[96], r[48], r2[24]; int s = g_s, lh = 10 * s, bw = (w - 6 * s) / 4, nw = 5 * 6 * s + 4 * s, k, n, on = bty.str > 0;
+    DWORD cv = on ? 0xFFFFFFFF : 0xFF808080;
+    sect(x, &y, w, TR("BELOHNUNGSSTAERKE", "REWARD STRENGTH"));
+    for (k = 0; k < 4; k++) if (button(x + k * (bw + 2 * s), y, bw, lh + 2 * s, sn[g_en][k], bty.str != k)) { bty.str = k; ini_set("Bounty", "Strength", k); }
+    y += lh + 8 * s;
+    n = toggle(x, y, w, TR("FORTSCHRITT IM SPIEL ANZEIGEN", "SHOW PROGRESS IN GAME"), bty.hud); if (n != bty.hud) { bty.hud = n; ini_set("Bounty", "HUD", n); }
+    y += lh + 3 * s;
+    {   /* v0.05: position + size of the in-game display */
+        int pw = 4 * 6 * s, sx = x + w * 11 / 20, sw = w - (sx - x) - 6 * s;
+        int fr = bty.fx >= 0, np = -1;
+        if (button(x, y, pw, lh, "<", 1)) np = fr ? bty.pos : (bty.pos + NBP - 1) % NBP;
+        if (fr) wsprintfA(l, TR("POSITION: FREI (MIT MAUS GEZOGEN)", "POSITION: FREE (DRAGGED)")); else wsprintfA(l, "POSITION: %s", buf_posn[bty.pos]);
+        text(x + (w - slen(l) * 6 * s) / 2, y + 2 * s, l, 0xFFFFFFFF);
+        if (button(x + w - pw, y, pw, lh, ">", 1)) np = fr ? bty.pos : (bty.pos + 1) % NBP;
+        if (np >= 0) { bty.pos = np; bty.fx = bty.fy = -1; ini_set("Bounty", "Position", np); ini_set("Bounty", "X", -1); ini_set("Bounty", "Y", -1); }
+        y += lh + 2 * s;
+        text(x, y, TR("ODER IM SPIEL MIT DER MAUS ZIEHEN, SOLANGE DIESES MENUE OFFEN IST.", "OR DRAG IT IN GAME WITH THE MOUSE WHILE THIS MENU IS OPEN."), 0xFF909090);
+        y += lh + 2 * s;
+        wsprintfA(l, TR("GROESSE: %d%%", "SIZE: %d%%"), bty_pct[bty.sz]); text(x, y, l, 0xFFFFFFFF);
+        bty.sz = slider(8192, sx, y + 3 * s, sw, NBTS, bty.sz); y += lh + 4 * s;
+    }
+    if (!g_hk[HK_KILL]) { text(x, y, TR("(KILL-ZAEHLER BELEGT - WIRKUNGSLOS)", "(KILL COUNTER TAKEN - NO EFFECT)"), 0xFFFF7050); y += lh; }
+    y += 3 * s;
+    wsprintfA(l, TR("BOUNTY - STUFE %d", "BOUNTY - STAGE %d"), bty.stage); sect(x, &y, w, l);
+    wsprintfA(l, TR("KILLS: %d / %d", "KILLS: %d / %d"), bty.kills, bty_need()); text(x, y, l, cv);
+    if (on) { rw_text(r, RW_SP, bty.str + 1); rw_text(r2, RW_XP, 500 * bty.str * plv()); scat(r, "  "); scat(r, r2); text(x + w - slen(r) * 6 * s, y, r, 0xFFFFE0A0); }
+    y += lh; bty_bar(x, y, w, bty.kills, bty_need(), 0xFF60C0FF); y += 8 * s;
+    sect(x, &y, w, "CHALLENGES");
+    for (k = 0; k < NCH; k++) {
+        ch_label(k, l); text(x, y + 2 * s, l, cv);
+        if (on) { rw_text(r, bty.cr[k], rw_amount(bty.cr[k], bty.cl[k])); text(x + w - nw - 4 * s - slen(r) * 6 * s, y + 2 * s, r, 0xFFFFE0A0); }
+        if (button(x + w - nw, y, nw, lh, TR("NEU", "NEW"), 1)) { ch_new(k); bty_save(); }
+        y += lh + s; bty_bar(x, y, w - nw - 4 * s, bty.ct[k] == CH_COMBO ? ch_combo_now(k) : bty.cp[k], ch_need(k), 0xFFE0A040); y += 6 * s;
+    }
+    y += 2 * s;
+    wsprintfA(l, TR("ERFUELLT GESAMT: %d", "COMPLETED TOTAL: %d"), bty.done); text(x, y + 2 * s, l, 0xFFC0C0C0);
+    if (button(x + w - 16 * 6 * s, y, 16 * 6 * s, lh, TR("ZURUECKSETZEN", "RESET"), 1)) {
+        bty.stage = 1; bty.kills = 0; bty.done = 0; for (k = 0; k < NCH; k++) bty.ct[k] = -1; for (k = 0; k < NCH; k++) ch_new(k); bty_save();
+        scpy(g_msg, TR("BOUNTY ZURUECKGESETZT", "BOUNTY RESET")); g_msgt = 180; }
+    y += lh + 6 * s;
+    text(x, y, TR("OHNE TREFFER: JEDER SCHADEN SETZT ZURUECK. STERN-GEGNER = GEGNER AB 1 STERN.", "NO HIT: ANY DAMAGE RESETS. STAR ENEMIES = ENEMIES WITH 1+ STAR."), 0xFF909090); y += lh;
+    text(x, y, TR("XP STEIGT MIT DER STUFE DES DRACHEN; KRISTALLFARBE ZUFAELLIG.", "XP GROWS WITH THE DRAGON'S LEVEL; CRYSTAL COLOUR RANDOM."), 0xFF909090);
+}
+static int bty_hud_on(void) { return bty.str && bty.hud; }
+static void bty_hud(void)
+{
+    char ln[5][64]; int n = 0, i, mw = 0, s = g_s, pad = 3 * s, rh = 10 * s, w, h, x, y, msg = g_bmsgt && GetTickCount() < g_bmsgt;
+    wsprintfA(ln[n++], "BOUNTY: %d/%d", bty.kills, bty_need());
+    for (i = 0; i < NCH; i++) ch_label(i, ln[n++]);
+    if (msg) scpy(ln[n++], g_bmsg);
+    for (i = 0; i < n; i++) if (slen(ln[i]) > mw) mw = slen(ln[i]);
+    w = mw * 6 * s + 2 * pad; h = n * rh + 2 * pad - 3 * s;
+    if (bty.fx >= 0) { x = bty.fx * g_uw / 1000; y = bty.fy * g_uh / 1000; }
+    else { x = bty.pos % 2 == 0 ? g_uw - w - 8 * s : 8 * s;
+           y = bty.pos < 2 ? g_uh / 8 : bty.pos < 4 ? (g_uh - h) / 2 : g_uh - h - g_uh / 8; }
+    {   /* v0.06: drag with the EmberSight overlay mouse (menu open, cursor not over a panel) */
+        int mx = -100000, my = 0, over;
+        if (g_om && g_orw > 0 && g_orh > 0) { mx = (int)(g_omx * g_gw / g_orw / g_k); my = (int)(g_omy * g_gh / g_orh / g_k); }
+        over = mx >= x && mx < x + w && my >= y && my < y + h;
+        if (g_om && g_obtn) {
+            if (!g_bdrag && !g_bprev && over && !g_oover) { g_bdrag = 1; g_bdx = mx - x; g_bdy = my - y; }
+            if (g_bdrag) { x = mx - g_bdx; y = my - g_bdy; }
+        } else if (g_bdrag) {
+            g_bdrag = 0; ini_set("Bounty", "X", bty.fx); ini_set("Bounty", "Y", bty.fy);
+        }
+        g_bprev = g_om && g_obtn;
+        if (x > g_uw - w) x = g_uw - w; if (y > g_uh - h) y = g_uh - h; if (x < 0) x = 0; if (y < 0) y = 0;
+        if (g_bdrag) { bty.fx = x * 1000 / g_uw; bty.fy = y * 1000 / g_uh; }
+        if (g_om && (over || g_bdrag)) rect((float)(x - s), (float)(y - s), (float)(w + 2 * s), (float)(h + 2 * s), g_bdrag ? 0x80FFD060 : 0x50FFD060);   /* drag hint */
+    }
+    rect((float)x, (float)y, (float)w, (float)h, 0x90000000);
+    for (i = 0; i < n; i++) text(x + pad, y + pad + i * rh, ln[i], msg && i == n - 1 ? 0xFF80FF80 : i == 0 ? 0xFF60C0FF : 0xFFFFE0A0);
+}
 static void tab_debug(int x, int y, int w)
 {
     char l[96]; int s = g_s, lh = 10 * s, n, k;
@@ -1345,7 +1805,7 @@ static void tab_debug(int x, int y, int w)
     text(x, y, TR("DBG IM KOPF ERNEUT: ZURUECK ZU DEN REITERN", "DBG IN HEADER AGAIN: BACK TO TABS"), 0xFF909090);
 }
 
-#define NTABS 7
+#define NTABS 8
 #define TAB_KEYS 3
 /* The menu is an EmberSight panel: EmberSight draws frame, header (title, DBG, DE/EN, ZOOM), tabs, footer and cursor
    and owns the overlay mouse. Without embersight.dll there is no menu (settings from scaleup.ini stay active). */
@@ -1354,8 +1814,8 @@ static void ui(void)
     ES_UI *u = g_esui;
     int s = g_s, lh = 10 * s, cw = u->w, yc, ch, xa = u->x, t, ingame;
     static int prevtab;
-    static const char *const tabl[2][NTABS] = { { "DRACHE", "ZIEL", "SCHWIERIG", "TASTEN", "BUFFS", "WELT", "EXTRA" },
-                                                { "DRAGON", "TARGET", "DIFFICULTY", "KEYS", "BUFFS", "WORLD", "EXTRA" } };
+    static const char *const tabl[2][NTABS] = { { "DRACHE", "ZIEL", "SCHWIERIG", "TASTEN", "BUFFS", "MISSION", "EXTRA", "BOUNTY" },
+                                                { "DRAGON", "TARGET", "DIFFICULTY", "KEYS", "BUFFS", "MISSION", "EXTRA", "BOUNTY" } };
     g_click = u->click && !g_drag;
     ingame = g_U != 0;
     ch = 32 * lh;                                   /* content height (fixed, same for all tabs) */
@@ -1375,8 +1835,9 @@ static void ui(void)
     case 2: tab_diff(xa, yc, cw); break;
     case 3: tab_keys(xa, yc, cw, ch); break;
     case 4: tab_buffs(xa, yc, cw); break;
-    case 5: tab_world(xa, yc, cw, ingame); break;
+    case 5: tab_world(xa, yc, cw, ch, ingame); break;
     case 6: tab_extra(xa, yc, cw); break;
+    case 7: tab_bounty(xa, yc, cw); break;
     case NTABS: tab_debug(xa, yc, cw); break;
     }
     u->y = yc + ch;
@@ -1392,6 +1853,7 @@ static void ui(void)
         if (g_save & 1024) ini_set("AutoTarget", "Angle", cfg.aimang);
         if (g_save & 2048) ini_set("AutoTarget", "MinDistance", cfg.aimmin);
         if (g_save & 4096) ini_set("Buffs", "Size", cfg.bufsz);
+        if (g_save & 8192) ini_set("Bounty", "Size", bty.sz);
         g_save = 0; g_drag = 0;
     }
 }
@@ -1410,7 +1872,9 @@ static void es_poll(void)   /* once per frame: register the menu, language of Em
         else { g_es_reg = 0; g_es_get = 0; logw("EmberSight (embersight.dll) nicht geladen: kein Menue (Mod Patcher: EmberSight einschalten)"); }
     }
     if (g_es_get) { ES_STATE st; memset(&st, 0, sizeof st); st.size = sizeof st; g_es_get(&st); g_en = st.en;
-        if (cfg.visible && !g_es_seen) g_capture = -1;   /* window closed: stop key capture */
+        g_opress = st.mouse && st.btn && !g_olast; g_olast = st.mouse && st.btn;
+        g_om = st.mouse; g_omx = st.mx; g_omy = st.my; g_obtn = st.btn; g_oover = st.over; g_orw = st.rw; g_orh = st.rh;
+        if (cfg.visible && !g_es_seen) { g_capture = -1; g_bpv = 0; }   /* window closed: stop key capture and buff example */
         cfg.visible = g_es_seen; g_es_seen = 0;
         g_es_single = g_es_show && !st.hubmode; }
 }
@@ -1431,6 +1895,13 @@ static const DWORD rs_ids[] = { 7, 8, 14, 15, 19, 20, 22, 27, 28, 29, 52, 136, 1
 static const DWORD rs_val[NRS] = { 0, 3, 0, 0, 5, 6, 1, 1, 0, 0, 0, 1, 0, 0xF, 1, 0 };
 static const DWORD ts_ids[] = { 1, 2, 4, 5 };
 static const DWORD ts_val[] = { 2, 0, 2, 0 };
+/* v0.10: game HUD hidden by dragon_gfx (HUD key, photo mode) -> hide own displays too (export DG_HudHidden, v1.25+) */
+static int gfx_hud_hidden(void)
+{
+    static int (__stdcall *f)(void); static int tried;
+    if (!tried) { HMODULE m = GetModuleHandleA("dragon_gfx.dll"); tried = 1; if (m) f = (int (__stdcall *)(void))GetProcAddress(m, "DG_HudHidden"); }
+    return f ? f() : 0;
+}
 static void draw_overlay(void *dev)
 {
     DWORD rs_old[NRS], ts_old[4], ts1c, ts1a, vs, ps = 0, vpo[6], vpf[6]; void *tex = 0; unsigned i; int vpok;
@@ -1458,7 +1929,8 @@ static void draw_overlay(void *dev)
     if (dp) dp(1);
     g_s = (g_gh + 240) / 480; if (g_s < 1) g_s = 1;
     g_k = buf_pct[cfg.bufsz] / 100.0f; g_uw = (int)(g_gw / g_k); g_uh = (int)(g_gh / g_k);
-    buff_hud();
+    if (cfg.buff || buff_pv()) buff_hud();
+    if (bty_hud_on()) { g_k = bty_pct[bty.sz] / 100.0f; g_uw = (int)(g_gw / g_k); g_uh = (int)(g_gh / g_k); bty_hud(); }
     flush();
     if (dp) dp(0);
 
@@ -1491,6 +1963,7 @@ static void poll_keys(void)
 }
 static void do_requests(void)   /* call game functions outside of Begin/EndScene */
 {
+    bty_pay();
     if (g_req_inv) {
         int k = g_req_inv - 1, r = (find_player(), inv_start(k)); static const char *const iz[2][3] = { { "KLEINE", "MITTLERE", "GROSSE" }, { "SMALL", "MEDIUM", "BIG" } };
         g_req_inv = 0;
@@ -1521,7 +1994,7 @@ static HRESULT WINAPI hk_Present(void *dev, const void *a, const void *b, HWND w
     poll_keys();
     km_capture_poll(); if (g_capblock > 0) g_capblock--;
     es_poll();
-    if (cfg.buff && g_U && buff_active()) draw_overlay(dev);
+    if (g_U && (buff_pv() || (!gfx_hud_hidden() && ((cfg.buff && buff_active()) || bty_hud_on())))) draw_overlay(dev);
     do_requests();
     return o_Present(dev, a, b, w, r);
 }
