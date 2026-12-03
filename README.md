@@ -6,6 +6,8 @@ Quality of life mod (`scaleup.dll`) for **The I of the Dragon** – **no cheats*
 
 These functions were part of the [ROAR Trainer](https://github.com/o0ro/iotd-o0ro-ROAR-Trainer) up to v0.78. ScaleUp has them on its own, so you can use them without the cheats – or together with the trainer (v0.79 or newer).
 
+> This page describes v0.09. The current release is still **v0.03**: the tabs MISSION (full mission texts) and BOUNTY and the movable buff window come with the next release.
+
 ## Contents
 - [Requirements](#requirements) · [Installation](#installation) · [Usage](#usage)
 - [Functions](#functions)
