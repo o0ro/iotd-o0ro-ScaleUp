@@ -2,6 +2,8 @@
 
 Quality of life mod (`scaleup.dll`) for **The I of the Dragon** – **no cheats**: adjustable difficulty (enemy strength, XP, invasions, lairs), bounty stages and challenges, auto target settings, key mapper, movable buff display, no altitude limit, full mission texts and statistics. Press **F11** in game to open the menu (key can be changed).
 
+![ScaleUp](screenshots/banner.jpg)
+
 These functions were part of the [ROAR Trainer](https://github.com/o0ro/iotd-o0ro-ROAR-Trainer) up to v0.78. ScaleUp has them on its own, so you can use them without the cheats – or together with the trainer (v0.79 or newer).
 
 ## Contents
