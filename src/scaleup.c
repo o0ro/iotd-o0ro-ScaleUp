@@ -15,7 +15,7 @@
  * buff display, EmberSight registration). The menu is an EmberSight panel (embersight.dll).
  *
  * Built without CRT: clang --target=i686-pc-windows-msvc, lld-link (see build.sh). */
-#define SU_VER "0.11"              /* in menu header and log; increase on every build */
+#define SU_VER "0.16"              /* in menu header and log; increase on every build */
 #define SU_DIR "scaleup-mod"       /* subfolder in InstallDir: scaleup.ini, scaleup.log, src */
 #define SU_KEY_DEF 0x7A            /* default menu key (single mode): F11 */
 
@@ -81,16 +81,21 @@ static void set_slot(void **slot, void *fn)
 
 /* readable memory? (no SEH without CRT) */
 typedef struct { void *base, *abase; DWORD aprot, size, state, prot, type; } MBI;
-static struct { DWORD lo, hi; } g_rc[16]; static int g_rci; static DWORD g_rct;   /* last valid regions (100 ms) */
+/* v0.15: one stamp per 4 KB page (valid for 100 ms) instead of 16 regions: the entities are spread over far more regions, so nearly every
+   check went to VirtualQuery, which cost up to 60 % of the slow frames. */
+static BYTE g_pg[0x100000], g_pgen = 1; static DWORD g_rct;
 static int rd(const void *p, DWORD n)
 {
-    MBI m; DWORD a = (DWORD)p, t = GetTickCount(); int i;
-    if (a < 0x10000) return 0;
-    if (t - g_rct > 100) { for (i = 0; i < 16; i++) g_rc[i].hi = 0; g_rct = t; }
-    for (i = 0; i < 16; i++) if (a >= g_rc[i].lo && a + n <= g_rc[i].hi && a + n > a) return 1;
+    MBI m; DWORD a = (DWORD)p, t = GetTickCount(), i, l, e;
+    if (a < 0x10000 || a + n < a) return 0;
+    if (t - g_rct > 100) { g_rct = t; if (!++g_pgen) { memset(g_pg, 0, sizeof(g_pg)); g_pgen = 1; } }
+    l = (n ? a + n - 1 : a) >> 12;
+    for (i = a >> 12; i <= l && g_pg[i] == g_pgen; i++) ;
+    if (i > l) return 1;
     if (!VirtualQuery(p, &m, sizeof(m))) return 0;
     if (m.state != 0x1000 /*MEM_COMMIT*/ || (m.prot & 0x101) /*NOACCESS|GUARD*/ || !(m.prot & 0xEE)) return 0;
-    i = g_rci++ & 15; g_rc[i].hi = 0; g_rc[i].lo = (DWORD)m.base; g_rc[i].hi = (DWORD)m.base + m.size;
+    i = (DWORD)m.base >> 12; e = i + (m.size >> 12);
+    for (; i < e && i < 0x100000 && g_pg[i] != g_pgen; i++) g_pg[i] = g_pgen;
     return a + n <= (DWORD)m.base + m.size;
 }
 #define P32(p, o) (*(DWORD *)((BYTE *)(p) + (o)))
@@ -103,7 +108,10 @@ static int rd(const void *p, DWORD n)
 static int g_en;   /* language: 0 = German, 1 = English (from EmberSight) */
 #define TR(de, en) (g_en ? (en) : (de))
 static struct { int key, visible, tab, nohlim, aimmode, aimrng, aimnear, aimang, aimmin, buff, bufpos, bufsz,
-                dpd, dhp, das, dms, drg, dxp, lairnb, lairsp; } cfg;
+                dpd, dhp, das, dms, drg, dxp, lairnb, lairsp,
+                asint, asslots,                                          /* v0.13: autosave */
+                cmp, cmptown, cmplair, cmpitem, cmpmis, cmppos, cmpsz,   /* v0.13: compass bar */
+                elch, elst, elmark, tname; } cfg;                               /* v0.13: elite enemies */
 static const int buf_pct[] = { 60, 80, 100, 125, 150, 200 };
 #define NBS 6
 static const char *const buf_posn_l[2][6] = { { "RECHTS OBEN", "LINKS OBEN", "RECHTS MITTE", "LINKS MITTE", "RECHTS UNTEN", "LINKS UNTEN" },
@@ -129,6 +137,17 @@ static const char *const aim_modes_l[2][5] = { { "STANDARD (BLICKRICHTUNG)", "NA
 #define NAMODE 5
 static const short lt_f[] = { 100, 150, 200, 300, 500, 1000 };   /* lair speed in percent */
 #define NLT 6
+static const short as_min[] = { 0, 5, 10, 15, 20, 30 };          /* v0.13: autosave interval in minutes, 0 = off */
+#define NASI 6
+#define NASL 5                                                   /* 1..5 autosave files */
+static const short el_ch[] = { 0, 2, 5, 10, 20, 35 };            /* v0.13: elite chance in percent */
+#define NELC 6
+static const struct { short hp, dmg, spd, xp; } el_f[] = { { 200, 125, 110, 200 }, { 300, 150, 120, 300 }, { 500, 200, 130, 500 } };   /* percent */
+#define NELS 3
+#define NSET 4                                                   /* v0.13: spell sets */
+static int g_setkey[NSET];
+static int g_cfx = -1, g_cfy = -1;                               /* v0.13: free position of the compass ([Compass] X/Y, 1/1000) */
+static int g_as_last;                                            /* number of the last autosave file */
 
 static int ini_int(const char *sec, const char *k, int def) { return (int)GetPrivateProfileIntA(sec, k, def, g_ini); }
 static void ini_set(const char *sec, const char *k, int v) { char b[16]; wsprintfA(b, "%d", v); WritePrivateProfileStringA(sec, k, b, g_ini); }
@@ -154,6 +173,7 @@ static void stats_save(void)
     WritePrivateProfileStringA("Statistics", "Energy", b, g_ini);
 }
 
+static int g_guard = 1, g_netlock;   /* v0.12: network game guard, 1 host / 2 client = world functions locked (net_tick) */
 static int g_bfx = -1, g_bfy = -1;   /* v0.09: free position of the buff display ([Buffs] X/Y, 1/1000, -1 = preset) */
 static void load_cfg(void)
 {
@@ -177,6 +197,9 @@ static void load_cfg(void)
     if (ini_int("Overlay", "TabOrder", 0) < 2) {   /* v0.04: new tab BOUNTY at 7, DBG moves to 8 */
         if (cfg.tab == 7) cfg.tab = 8;
         ini_set("Overlay", "Tab", cfg.tab); ini_set("Overlay", "TabOrder", 2); }
+    if (ini_int("Overlay", "TabOrder", 0) < 3) {   /* v0.13: new tabs COMPASS, SPELLS, BESTIARY at 8..10, DBG moves to 11 */
+        if (cfg.tab == 8) cfg.tab = 11;
+        ini_set("Overlay", "Tab", cfg.tab); ini_set("Overlay", "TabOrder", 3); }
     cfg.dpd = clampi(ini_int("Difficulty", "DamageToPlayer", DIF1), NDIF, DIF1);
     cfg.dhp = clampi(ini_int("Difficulty", "EnemyHP", DIF1), NDIF, DIF1);
     cfg.das = clampi(ini_int("Difficulty", "EnemyAttackSpeed", DIF1), NDIF, DIF1);
@@ -185,7 +208,18 @@ static void load_cfg(void)
     cfg.dxp = clampi(ini_int("Difficulty", "XPReward", DIF1), NDIF, DIF1);
     cfg.lairnb = ini_int("Difficulty", "LairsIgnoreTown", 0);
     cfg.lairsp = clampi(ini_int("Difficulty", "LairSpeed", 0), NLT, 0);
+    /* v0.13 */
+    cfg.asint = clampi(ini_int("Autosave", "AutosaveInterval", 0), NASI, 0); cfg.asslots = clampi(ini_int("Autosave", "AutosaveSlots", 2), NASL, 2);
+    g_as_last = clampi(ini_int("Autosave", "Last", 0), NASL + 1, 0);
+    cfg.cmp = ini_int("Compass", "Compass", 1); cfg.cmptown = ini_int("Compass", "CompassTown", 1); cfg.cmplair = ini_int("Compass", "CompassLairs", 1);
+    cfg.cmpitem = ini_int("Compass", "CompassItems", 1); cfg.cmpmis = ini_int("Compass", "CompassMission", 1);
+    cfg.cmppos = clampi(ini_int("Compass", "CompassPosition", 0), 2, 0); cfg.cmpsz = clampi(ini_int("Compass", "CompassSize", 2), NBS, 2);
+    g_cfx = ini_int("Compass", "X", -1); g_cfy = ini_int("Compass", "Y", -1);
+    if (g_cfx < 0 || g_cfx > 1000 || g_cfy < 0 || g_cfy > 1000) g_cfx = g_cfy = -1;
+    cfg.elch = clampi(ini_int("Elite", "EliteChance", 0), NELC, 0); cfg.elst = clampi(ini_int("Elite", "EliteStrength", 1), NELS, 1); cfg.elmark = ini_int("Elite", "EliteMarker", 1); cfg.tname = ini_int("Bestiary", "EnemyNames", 1);
+    { int k; char kn[8]; for (k = 0; k < NSET; k++) { wsprintfA(kn, "Key%d", k + 1); g_setkey[k] = ini_int("SpellSets", kn, 0); } }
     g_dbglog = ini_int("Debug", "Log", 0);
+    g_guard = ini_int("Network", "Guard", 1);
 }
 static void bty_load(void);
 static void init_paths(void)
@@ -232,6 +266,25 @@ static int find_player(void)
     g_H = (BYTE *)P32(g_E, 0xC8);
     if (g_H && !rd(g_H, 0x10)) g_H = 0;
     return 1;
+}
+/* v0.12: network game guard ([Network] Guard, default 1). Enemy values, lairs and invasions are not part of the game's
+   net protocol and every player simulates his own share of the units, so changing them on one PC splits the worlds.
+   Session = holder [App+0x18]: +0 server, or +4 client that is connected (+0x84). Same test as IsNetGame 0x46A3C0 without
+   its "world is running" part, so the guard is already on while a network game loads. Both are freed by LeaveGame 0x46B090. */
+static int net_state(void)   /* 1 host, 2 client, 0 = no network game (independent of the guard switch) */
+{
+    BYTE *h, *c;
+    if (g_app && rd(g_app + 0x18, 4) && (h = (BYTE *)P32(g_app, 0x18)) && rd(h, 8)) {
+        if (P32(h, 0)) return 1;
+        if ((c = (BYTE *)P32(h, 4)) && rd(c + 0x84, 4) && P32(c, 0x84)) return 2;
+    }
+    return 0;
+}
+static void net_tick(void)
+{
+    static int last; int n = g_guard ? net_state() : 0;
+    if (n != last) logw(n == 1 ? "Netzspiel (Host): Welt-Funktionen gesperrt" : n ? "Netzspiel (Client): Welt-Funktionen gesperrt" : "Netzspiel beendet: Welt-Funktionen wieder frei");
+    g_netlock = last = n;
 }
 static const char *cur_area(void)   /* name of the current area: [[[App+0x1C]+0x38]+0xAC] */
 {
@@ -373,6 +426,75 @@ static int ent_level(BYTE *e)   /* unit level U+0xE44 (1 = no star), U = [E+0xC4
     return (int)P32(u, 0xE44);
 }
 
+/* ---- v0.13: access to unit types, forces and game text ---- */
+static float fsqrt(float x) { float r; __asm__("sqrtss %1, %0" : "=x"(r) : "x"(x)); return r; }
+static float fatan2(float y, float x) { float r; __asm__("fpatan" : "=t"(r) : "0"(x), "u"(y) : "st(1)"); return r; }
+static float awrap(float a) { while (a > 3.14159265f) a -= 6.2831853f; while (a < -3.14159265f) a += 6.2831853f; return a; }
+static int in_world(void) { return g_U && rd(g_app + 0xA8, 8) && P32(g_app, 0xA8) == P32(g_app, 0xAC); }   /* game world runs (no game menu, no loading) */
+static int is_dead(BYTE *e) { return ((BYTE (__thiscall *)(void*))0x43BD50)(e) != 0; }
+static int type_num(void) { BYTE *db; return g_app && rd(g_app + 0x4C, 4) && (db = (BYTE *)P32(g_app, 0x4C)) && rd(db, 4) && (int)P32(db, 0) > 0 && (int)P32(db, 0) <= 4096 ? (int)P32(db, 0) : 0; }
+static BYTE *type_get(int i)   /* type info TI, 0 = no such type */
+{
+    BYTE *t;
+    if (i < 0 || i >= type_num()) return 0;
+    t = ((BYTE *(__thiscall *)(void*, int))0x446DF0)((void *)P32(g_app, 0x4C), i);
+    return t && rd(t, 0xC4) ? t : 0;
+}
+static const char *type_name(int i) { BYTE *t = type_get(i); const char *n = t ? (const char *)P32(t, 0) : 0; return n && rd(n, 2) && n[0] ? n : "?"; }
+static BYTE *force_get(int i)   /* force table [App+0x58]: +8 count, +0x14 array */
+{
+    BYTE *f, **a;
+    if (!g_app || !rd(g_app + 0x58, 4) || !(f = (BYTE *)P32(g_app, 0x58)) || !rd(f, 0x18) || i < 0 || i >= (int)P32(f, 8) || !(a = (BYTE **)P32(f, 0x14))) return 0;
+    return rd(a + i, 4) && a[i] && rd(a[i], 0x74) ? a[i] : 0;
+}
+static const char *force_name(int i) { BYTE *f = force_get(i); const char *n = f ? (const char *)P32(f, 0) : 0; return n && rd(n, 2) && n[0] ? n : "?"; }
+static int force_find(const char *n) { int i; for (i = 0; i < 4096 && force_get(i); i++) if (!lstrcmpiA(force_name(i), n)) return i; return -1; }
+static const char *gstr(const char *id) { const char *p = ((const char *(__thiscall *)(void*, const char*))0x5087B0)((void *)P32(g_app, 0x54), id); return p && rd(p, 1) ? p : ""; }
+/* game text (code page 1252) -> overlay font: umlauts as two letters, unknown characters dropped; line = 1: only the first line */
+static void gtext(char *o, int cap, const char *p, int line)
+{
+    int n = 0;
+    for (; *p && n < cap - 3; p++) {
+        BYTE c = (BYTE)*p; const char *r = 0;
+        if (line && (c == '\r' || c == '\n')) break;
+        if (c == 0xE4 || c == 0xC4) r = "AE"; else if (c == 0xF6 || c == 0xD6) r = "OE"; else if (c == 0xFC || c == 0xDC) r = "UE"; else if (c == 0xDF) r = "SS";
+        else if (c == 0x91 || c == 0x92 || c == 0xB4) r = "'"; else if (c == 0x96 || c == 0x97) r = "-";
+        if (r) while (*r) o[n++] = *r++; else if (c < 0x80) o[n++] = (char)c;
+    }
+    o[n] = 0;
+}
+static void type_label(char *o, int cap, const char *n)   /* BigEarther -> BIG EARTHER */
+{
+    int i, k = 0;
+    for (i = 0; n[i] && k < cap - 2; i++) {
+        char c = n[i] == '_' || n[i] == '-' ? ' ' : n[i];
+        if (i && c >= 'A' && c <= 'Z' && n[i - 1] >= 'a' && n[i - 1] <= 'z') o[k++] = ' ';
+        o[k++] = c;
+    }
+    o[k] = 0;
+}
+/* message over the game (menu closed), e.g. for the spell set keys */
+static char g_hmsg[72]; static DWORD g_hmsgt;
+static int hmsg_on(void) { return g_hmsgt && (int)(g_hmsgt - GetTickCount()) > 0; }
+
+/* ---- v0.13: elite enemies. No own list of units: a unit is elite when a hash of its entity ID (E+0xB4, kept in savegames) is below
+   the chance, so the same enemies are elite again after loading. Only normal monsters: side 3, XP > 0, no mission unit (type +0xC0),
+   type HP <= 600. HP and move speed are set in diff_tick, damage in hk_udmg, XP in hk_killxp, bounty in bty_kill. ---- */
+static int el_is(BYTE *e)
+{
+    BYTE *t, *v; DWORD h;
+    if (!cfg.elch || g_netlock || !e || e == g_E || !rd(e, 0x150) || P32(e, 0x120) != 3 || !P32(e, 0xC4)) return 0;
+    h = P32(e, 0xB4) * 2654435761u; h ^= h >> 15; h *= 0x85EBCA6Bu; h ^= h >> 13;
+    if (h % 100 >= (DWORD)el_ch[cfg.elch]) return 0;
+    if (!(t = type_get((int)P32(e, 0xB8))) || P8(t, 0xC0) || !(v = (BYTE *)P32(t, 0x20)) || !rd(v, 12)) return 0;
+    return PF(v, 8) > 0 && PF(v, 0) > 0 && PF(v, 0) <= 600;
+}
+static struct { BYTE *e; DWORD id; int vis; } g_el[48]; static int g_nel;   /* elites near the player (diff_tick), for the marker */
+static struct { BYTE *e; DWORD id, t; } g_lh, g_tn;   /* v0.14: unit last hit by the player / unit whose name is shown (t = time of the hit / 1 = in sight) */
+static int g_tntype = -1, g_eshud;   /* v0.14: type of the last named unit (bestiary); EmberSight hides the game HUD (hub open) */
+static BYTE *g_vic;          /* unit whose HP object takes damage right now (hk_hpdmg) */
+static DWORD g_hitt;         /* time of the last hit on the player */
+
 /* ---- v0.04: bounty + challenges. Kills come from hk_die, hits on the player from hk_udmg; rewards are queued
    and paid in do_requests (game thread, outside Begin/EndScene) like the trainer does:
    XP 0x43D000(E, float), character points P::Get 0x429680 / Set 0x4296B0, crystals P::AddMagicStone 0x429B80(type) ---- */
@@ -452,9 +574,9 @@ static int ch_combo_now(int i)   /* kills inside the combo window right now */
 static void bty_msg(const char *head, const char *rw) { wsprintfA(g_bmsg, "%s: %s", head, rw); g_bmsgt = GetTickCount() + 5000; }
 static void bty_kill(BYTE *e)
 {
-    DWORD now = GetTickCount(); int i, n; char r[48];
+    DWORD now = GetTickCount(); int i, n, el = el_is(e); char r[48];
     if (!bty.str) return;
-    if (++bty.kills >= bty_need()) {
+    if ((bty.kills += el ? 3 : 1) >= bty_need()) {   /* v0.13: an elite enemy counts three times */
         int sp = bty.str + 1, xp = 500 * bty.str * plv(); char r2[24];
         g_rw_sp += sp; g_rw_xp += xp; bty.kills = 0; bty.stage++; bty.done++;
         rw_text(r, RW_SP, sp); rw_text(r2, RW_XP, xp); scat(r, " "); scat(r, r2);
@@ -463,7 +585,7 @@ static void bty_kill(BYTE *e)
     for (i = 0; i < NCH; i++) {
         int t = bty.ct[i], done = 0;
         if (t == CH_COMBO) { int k; for (k = 7; k > 0; k--) g_ck[i][k] = g_ck[i][k - 1]; g_ck[i][0] = now; done = (bty.cp[i] = ch_combo_now(i)) >= ch_need(i); }
-        else if (t == CH_CLEAN || ent_level(e) >= 2) done = ++bty.cp[i] >= ch_need(i);
+        else if (t == CH_CLEAN || el || ent_level(e) >= 2) done = ++bty.cp[i] >= ch_need(i);
         if (done) {
             n = rw_amount(bty.cr[i], bty.cl[i]); rw_add(bty.cr[i], n); rw_text(r, bty.cr[i], n);
             bty_msg(TR("CHALLENGE ERFUELLT", "CHALLENGE DONE"), r); bty.done++; ch_new(i); bty_save();
@@ -487,7 +609,12 @@ static float __fastcall hk_udmg(BYTE *u, void *edx, int a1, float a2, int a3, in
 {
     float r = ((PFN_UDMG)g_udmg_next)(u, a1, a2, a3, a4, att, a6, a7);
     if (u && u == g_U && r > 0 && cfg.dpd != DIF1) r *= dif_f[cfg.dpd] / 100.0f;
-    if (u && u == g_U && r > 0) bty_hit();
+    if (u && u == g_U && r > 0 && cfg.elch) {   /* v0.13: hit by an elite enemy (or its missile: owner chain +0x98) */
+        BYTE *a = (BYTE *)att; int i;
+        for (i = 0; i < 16 && a && rd(a + 0x98, 4) && P32(a, 0x98); i++) a = (BYTE *)P32(a, 0x98);
+        if (a && el_is(a)) r *= el_f[cfg.elst].dmg / 100.0f;
+    }
+    if (u && u == g_U && r > 0) { bty_hit(); g_hitt = GetTickCount(); }
     return r;
 }
 /* XP reward: on death (0x446140) each living damage dealer gets its share via 0x4463F8 "call 0x43D000"
@@ -495,6 +622,7 @@ static float __fastcall hk_udmg(BYTE *u, void *edx, int a1, float a2, int a3, in
 static void __fastcall hk_killxp(BYTE *e, void *edx, float x)
 {
     if (e && e == g_E && cfg.dxp != DIF1) x *= dif_f[cfg.dxp] / 100.0f;
+    if (e && e == g_E && g_vic && el_is(g_vic)) x *= el_f[cfg.elst].xp / 100.0f;   /* v0.13 */
     ((void (__thiscall *)(void*, float))0x43D000)(e, x);
 }
 /* kills: HP object damage 0x446140 (VTable slot 0x61D2D4) remembers the attacker; death finalisation call 0x446737
@@ -503,7 +631,14 @@ static BYTE *g_att;
 typedef int (__thiscall *PFN_HPD)(void*, void*, float, float);
 static int __fastcall hk_hpdmg(void *hp, void *edx, BYTE *att, float d, float x)
 {
-    BYTE *o = g_att; int r; g_att = att; r = ((PFN_HPD)0x446140)(hp, att, d, x); g_att = o; return r;
+    BYTE *o = g_att, *v = g_vic; int r;
+    g_att = att; g_vic = hp && rd((BYTE *)hp + 4, 4) ? (BYTE *)P32(hp, 4) : 0;   /* v0.13: H+4 = unit */
+    if (cfg.tname && d > 0 && g_vic && g_vic != g_E && att && rd(g_vic, 0x150)) {   /* v0.14: hit by the dragon (owner chain +0x98) */
+        BYTE *a = att; int i;
+        for (i = 0; i < 16 && a && rd(a + 0x98, 4) && P32(a, 0x98); i++) a = (BYTE *)P32(a, 0x98);
+        if (a == g_E) { g_lh.e = g_vic; g_lh.id = P32(g_vic, 0xB4); g_lh.t = GetTickCount(); }
+    }
+    r = ((PFN_HPD)0x446140)(hp, att, d, x); g_att = o; g_vic = v; return r;
 }
 static void __fastcall hk_die(BYTE *e, void *edx)
 {
@@ -532,25 +667,38 @@ static void diff_save(void)
 }
 static void diff_tick(void)
 {
-    static DWORD last; static float php = 1, pas = 1, pms = 1, prg = 1;
+    static DWORD last; static float php = 1, pas = 1, pms = 1, prg = 1, peh = 1, pes = 1;   /* v0.13: peh/pes = elite factors of the last pass, 1 = off */
     float fhp = dif_f[cfg.dhp] / 100.0f, fas = dif_f[cfg.das] / 100.0f, fms = dif_f[cfg.dms] / 100.0f, frg = dif_f[cfg.drg] / 100.0f;
+    float feh = cfg.elch ? el_f[cfg.elst].hp / 100.0f : 1, fes = cfg.elch ? el_f[cfg.elst].spd / 100.0f : 1;
+    static struct { BYTE *e; DWORD id; int vis; } old[48]; int on, q;
     DWORD now = GetTickCount(); BYTE **l; int n, i;
+    if (g_netlock) { php = pas = pms = prg = peh = pes = 1; g_nel = 0; return; }   /* v0.12: the units of a network game are new, nothing to restore */
     if (!g_U || !g_E || now - last < 500) return;
     last = now;
-    if (fhp == 1 && php == 1 && fas == 1 && pas == 1 && fms == 1 && pms == 1 && frg == 1 && prg == 1) return;
-    n = area_list(&l);
+    if (fhp == 1 && php == 1 && fas == 1 && pas == 1 && fms == 1 && pms == 1 && frg == 1 && prg == 1 && feh == 1 && peh == 1) { g_nel = 0; return; }
+    n = area_list(&l); on = g_nel; memcpy(old, g_el, sizeof(old)); g_nel = 0;
     for (i = 0; i < n; i++) {
-        BYTE *e = l[i], *u = (BYTE *)P32(e, 0xC4), *h = (BYTE *)P32(e, 0xC8), *ti, *tv; float v;
+        BYTE *e = l[i], *u = (BYTE *)P32(e, 0xC4), *h = (BYTE *)P32(e, 0xC8), *ti, *tv; float v, tm; int el = el_is(e);
         if (!rd(u + 0xC7C, 0xC) || !rd(h, 0x18)) continue;
-        if (!(fhp == 1 && php == 1) && (ti = ((BYTE *(__thiscall *)(void*))0x43BD30)(e)) && rd(ti + 0x20, 4) && (tv = (BYTE *)P32(ti, 0x20)) && rd(tv, 4)) {
-            int L = ent_level(e); float base = PF(tv, 0) * (1.0f + 0.5f * (float)((L >= 1 && L <= 100 ? L : 1) - 1)), tg = base * fhp, mx = PF(h, 0xC);
-            if (base > 0 && mx > 0 && PF(h, 8) > 0 && DFABS(mx - tg) > 0.5f) { PF(h, 8) = PF(h, 8) / mx * tg; PF(h, 0xC) = tg; }
+        if ((!(fhp == 1 && php == 1) || el || peh != 1) && (ti = ((BYTE *(__thiscall *)(void*))0x43BD30)(e)) && rd(ti + 0x20, 4) && (tv = (BYTE *)P32(ti, 0x20)) && rd(tv, 4)) {
+            int L = ent_level(e); float base = PF(tv, 0) * (1.0f + 0.5f * (float)((L >= 1 && L <= 100 ? L : 1) - 1)), tg = base * fhp * (el ? feh : 1), mx = PF(h, 0xC);
+            /* v0.13: with 100 % enemy HP only elites are changed, and units that were elite before (HP = old elite value) are set back */
+            if (el || !(fhp == 1 && php == 1) || DFABS(mx - base * peh) < 0.5f)
+                if (base > 0 && mx > 0 && PF(h, 8) > 0 && DFABS(mx - tg) > 0.5f) { PF(h, 8) = PF(h, 8) / mx * tg; PF(h, 0xC) = tg; }
         }
         v = PF(u, 0xC7C); if (v != fas && (DFABS(v - pas) < 1e-4f || DFABS(v - 1.0f) < 1e-4f)) PF(u, 0xC7C) = fas;
-        v = PF(u, 0xC84); if (v != fms && (DFABS(v - pms) < 1e-4f || DFABS(v - 1.0f) < 1e-4f)) PF(u, 0xC84) = fms;
+        v = PF(u, 0xC84); tm = el ? fms * fes : fms;
+        if (v != tm && (DFABS(v - pms) < 1e-4f || DFABS(v - 1.0f) < 1e-4f || (peh != 1 && DFABS(v - pms * pes) < 1e-4f))) PF(u, 0xC84) = tm;
         v = PF(h, 0x14);  if (v != frg && (DFABS(v - prg) < 1e-4f || DFABS(v - 1.0f) < 1e-4f)) PF(h, 0x14) = frg;
+        if (el && cfg.elmark && g_nel < 48 && rd(e, 0x150)) {
+            float dx = PF(e, 0x144) - PF(g_E, 0x144), dy = PF(e, 0x148) - PF(g_E, 0x148);
+            if (dx * dx + dy * dy < 160000.0f) {
+                g_el[g_nel].e = e; g_el[g_nel].id = P32(e, 0xB4); g_el[g_nel].vis = 0;
+                for (q = 0; q < on; q++) if (old[q].e == e && old[q].id == g_el[g_nel].id) g_el[g_nel].vis = old[q].vis;
+                g_nel++; }
+        }
     }
-    php = fhp; pas = fas; pms = fms; prg = frg;
+    php = fhp; pas = fas; pms = fms; prg = frg; peh = feh; pes = fes;
 }
 /* ---- invasions. GlobalWorld G = [App+0x1C]: +0x38 current Area*. Area: +0xAC name, +0x58/+0x64 linked areas,
    Area::Invasion 0x518EE0 (thiscall, int size 0..2, Area *source) queues the monsters (from the source area's lairs);
@@ -598,9 +746,9 @@ static int lair_types(void)   /* refresh the list when the type DB changes */
 }
 static void lair_tick(void)
 {
-    static int lastnb = -1; BYTE *p = (BYTE *)0x518DE6; int k, f = lt_f[cfg.lairsp];
-    if (g_hk[HK_LAIR] && cfg.lairnb != lastnb && (p[0] == 0x74 || p[0] == 0xEB) && p[1] == 0x1C) {
-        DWORD op; VirtualProtect(p, 1, 0x40, &op); p[0] = cfg.lairnb ? 0xEB : 0x74; VirtualProtect(p, 1, op, &op); lastnb = cfg.lairnb;
+    static int lastnb = -1; BYTE *p = (BYTE *)0x518DE6; int k, nb = cfg.lairnb && !g_netlock, f = g_netlock ? 100 : lt_f[cfg.lairsp];   /* v0.12: game values in a network game */
+    if (g_hk[HK_LAIR] && nb != lastnb && (p[0] == 0x74 || p[0] == 0xEB) && p[1] == 0x1C) {
+        DWORD op; VirtualProtect(p, 1, 0x40, &op); p[0] = nb ? 0xEB : 0x74; VirtualProtect(p, 1, op, &op); lastnb = nb;
     }
     if (!g_U || !lair_types() || f == g_lapplied) return;
     for (k = 0; k < g_nlt; k++) {
@@ -609,6 +757,288 @@ static void lair_tick(void)
         PF(l, 4) = g_lorig[k][0] * 100.0f / f; PF(l, 8) = g_lorig[k][1] * 100.0f / f; PF(l, 0xC) = g_lorig[k][2] * 100.0f / f;
     }
     g_lapplied = f;
+}
+
+/* ---- v0.13: autosave. Same way as the game's quicksave (0x46D0A0): 0x468410(App) orders the preview picture, the renderer takes it
+   in the next frame (App+0x125 = 1), then RequestSaveLoad 0x46A540(App, GString *name, 1 = save); the main loop saves after the frame
+   and shows its own message. Files Saves\ScaleUp Auto 1..n.sav in turn. Rules in claude\analyse\speichern.md. ---- */
+static int g_as_now, g_as_step; static DWORD g_as_ms, g_as_ok;   /* manual request, picture ordered; play time since the last save, time the conditions are met */
+static int as_allowed(void)
+{
+    BYTE *st, *h, *w, *g;
+    if (!g_app || !g_U || !g_E || !g_H || !rd(g_app + 0xA0, 0x90) || net_state()) return 0;
+    st = (BYTE *)P32(g_app, 0xAC);
+    if (!st || !in_world() || P32(g_app, 0xBC) != (DWORD)st || !rd(st + 0x80, 1) || !P8(st, 0x80)) return 0;   /* world runs, not game over */
+    if (P8(g_app, 0xA1) || P32(g_app, 0xA4) || (int)P32(g_app, 0xD0) > 0 || (int)P32(g_app, 0xDC) > 0 || P8(g_app, 0xE0)) return 0;   /* tutorial, locked controls, save or area change pending */
+    if (!(h = (BYTE *)P32(g_app, 0x5C)) || !rd(h + 0x35EC, 4) || P32(h, 0x35EC)) return 0;                     /* dialog open */
+    if (!(w = (BYTE *)P32(g_app, 0x1C)) || !rd(w + 0x28, 0x14) || !P32(w, 0x38) || P32(w, 0x28)) return 0;     /* no area, dragon transformed */
+    if (!(g = (BYTE *)P32(g_app, 0x44)) || !rd(g + 0x30, 4) || P32(g, 0x30)) return 0;                         /* JetMan */
+    return PF(g_H, 8) > 0 && PF(g_H, 8) >= 0.25f * PF(g_H, 0xC);
+}
+static void as_tick(void)   /* do_requests, every frame */
+{
+    static DWORD lt; static char nm[40]; struct { char *p; int len; } gs; char b[96];
+    DWORD now = GetTickCount(), dt = lt ? now - lt : 0, due = (DWORD)as_min[cfg.asint] * 60000; int n, fight;
+    lt = now; if (dt > 1000) dt = 0;
+    if (!g_U || (!cfg.asint && !g_as_now)) { g_as_ms = g_as_ok = 0; g_as_step = 0; if (!g_U) g_as_now = 0; return; }
+    if (!g_om) g_as_ms += dt;
+    if (g_om || !as_allowed()) { g_as_ok = 0; g_as_step = 0; return; }   /* menu open or not allowed: wait */
+    g_as_ok += dt;
+    if (!g_as_step) {
+        fight = g_hitt && now - g_hitt < 10000 && g_as_ms < due + 180000;   /* in a fight: up to 3 minutes later */
+        if (g_as_now ? g_as_ok < 500 : g_as_ms < due || g_as_ok < 3000 || fight) return;
+        ((void (__thiscall *)(void*))0x468410)(g_app); g_as_step = 1; return;
+    }
+    if (P8(g_app, 0x124) && ++g_as_step < 30) return;   /* picture not taken yet */
+    n = g_as_last % (cfg.asslots + 1) + 1;
+    wsprintfA(nm, "Saves\\ScaleUp Auto %d.sav", n); gs.p = nm; gs.len = slen(nm);
+    ((void (__thiscall *)(void*, void*, int))0x46A540)(g_app, &gs, 1);
+    wsprintfA(b, (int)P32(g_app, 0xD0) > 0 ? "Autosave: %s" : "Autosave: %s vom Spiel abgelehnt", nm); logw(b);
+    g_as_last = n; ini_set("Autosave", "Last", n); g_as_ms = g_as_ok = 0; g_as_step = 0; g_as_now = 0;
+}
+
+/* ---- v0.13: compass targets, once per second (do_requests). Town, lairs and items only where the minimap is uncovered (same test as the
+   minimap, 0x4ED220); mission targets = active script events like the trainer's mission markers. claude\analyse\kompass.md ---- */
+enum { CT_TOWN, CT_SITE, CT_LAIR, CT_STONE, CT_SPELL, CT_ART, CT_MIS, NCT };
+#define CMAX 96
+static struct { float x, y; int t; } g_ct[CMAX]; static int g_nct;
+static BYTE g_ity[4096], *g_itydb; static int g_ityn; static DWORD g_ctt;   /* g_ctt: time of the last scan, 0 = scan now */
+static int cmp_on(void) { return cfg.cmp && in_world() && !P32((BYTE *)P32(g_app, 0x44), 0x30); }
+static void ct_add(float x, float y, int t)
+{
+    int i;
+    for (i = 0; i < g_nct; i++) if (g_ct[i].t == t && g_ct[i].x == x && g_ct[i].y == y) return;
+    if (g_nct < CMAX) { g_ct[g_nct].x = x; g_ct[g_nct].y = y; g_ct[g_nct++].t = t; }
+}
+static int explored(BYTE *hud, float x, float y)
+{
+    float p[2]; if (!rd(hud + 0x54A8, 0x10) || (int)P32(hud, 0x54B4) < 0) return 0;
+    p[0] = x; p[1] = y; return ((BYTE (__thiscall *)(void*, float*))0x4ED220)(hud, p) != 0;
+}
+static void item_types(void)   /* kind of pick-up per unit type (TI+0x34), once per type table */
+{
+    BYTE *db = (BYTE *)P32(g_app, 0x4C); int i, n = type_num();
+    if (db == g_itydb && n == g_ityn) return;
+    g_itydb = db; g_ityn = n;
+    for (i = 0; i < n; i++) { BYTE *t = type_get(i); int k = t ? (int)P32(t, 0x34) : 0; g_ity[i] = k >= 1 && k <= 3 ? CT_STONE : k == 4 ? CT_SPELL : k == 5 || k == 6 ? CT_ART : 0xFF; }
+}
+static int mt_live(BYTE *e) { return e && e != g_E && rd(e, 0x150) && !(P32(e, 8) & 0x20) && !is_dead(e); }
+static int g_mty[16], g_nmty;
+static void mt_target(int id, int type)   /* script event: entity ID or any unit of a type (collected in g_mty) */
+{
+    int i;
+    if (id > 0) { BYTE *e = ((BYTE *(__thiscall *)(void*, int))0x442090)((void *)P32(g_app, 0x50), id); if (mt_live(e)) ct_add(PF(e, 0x144), PF(e, 0x148), CT_MIS); return; }
+    if (type < 0) return;
+    for (i = 0; i < g_nmty; i++) if (g_mty[i] == type) return;
+    if (g_nmty < 16) g_mty[g_nmty++] = type;
+}
+static void mt_events(BYTE *hud)   /* script manager [App+0x6C]: +4 count, +0x10 scripts: +8 count, +0x14 events (see roar.c mission_scan) */
+{
+    BYTE *sm, **sa, *ml, **ma; const char *area = cur_area(); int ns, nm, i, j;
+    if (rd(hud + 0x35E0, 4) && (ml = (BYTE *)P32(hud, 0x35E0)) && rd(ml, 0x88) && (nm = (int)P32(ml, 0x68)) > 0 && nm < 1024 && (ma = (BYTE **)P32(ml, 0x74)) && rd(ma, nm * 4))
+        for (i = 0; i < nm; i++) if (mt_live(ma[i])) ct_add(PF(ma[i], 0x144), PF(ma[i], 0x148), CT_MIS);   /* spell DETECT MISSION */
+    if (!(sm = (BYTE *)P32(g_app, 0x6C)) || !rd(sm, 0x14) || (ns = (int)P32(sm, 4)) <= 0 || ns > 256 || !(sa = (BYTE **)P32(sm, 0x10)) || !rd(sa, ns * 4)) return;
+    for (i = 0; i < ns; i++) {
+        BYTE *s = sa[i], **ev; int ne;
+        if (!s || !rd(s, 0x18) || (ne = (int)P32(s, 8)) <= 0 || ne > 256 || !(ev = (BYTE **)P32(s, 0x14)) || !rd(ev, ne * 4)) continue;
+        for (j = 0; j < ne; j++) {
+            BYTE *e = ev[j]; int t; const char *ar;
+            if (!e || !rd(e, 0x58)) continue;
+            t = (int)P32(e, 0);
+            if (t == 2 || t == 0xF) {   /* player / unit at place */
+                ar = (const char *)P32(e, 0x10);
+                if (!ar || !rd(ar, 1) || !ar[0] || !area || !lstrcmpiA(ar, area)) ct_add(PF(e, 0x18), PF(e, 0x1C), CT_MIS);
+                if (t == 0xF) mt_target((int)P32(e, 0x24), -1);
+            } else if (t == 0xB || t == 0xE) mt_target((int)P32(e, 0x24), (int)P32(e, 0x28));
+            else if (t == 0x10) mt_target((int)P32(e, 0x24), -1);
+            else if (t == 0xD) { mt_target((int)P32(e, 0x24), (int)P32(e, 0x28)); mt_target((int)P32(e, 0x2C), (int)P32(e, 0x30)); }
+        }
+    }
+}
+static void cmp_scan(void)
+{
+    BYTE *a = inv_area(), *hud = (BYTE *)P32(g_app, 0x5C), *t, **l, *h, **bk; int i, n, nb, b, guard = 0;
+    g_nct = 0; g_nmty = 0;
+    if (!a || !hud || !rd(hud + 0x3650, 0x10)) return;
+    if (cfg.cmpmis) mt_events(hud);
+    if (cfg.cmptown) {
+        if ((t = (BYTE *)P32(a, 0x24)) && rd(t, 0x24) && ((float (__thiscall *)(void*))0x51DE40)(t) > 0) { if (explored(hud, PF(t, 8), PF(t, 0xC))) ct_add(PF(t, 8), PF(t, 0xC), CT_TOWN); }
+        else if (PF(a, 0x1C) >= 0 && PF(a, 0x20) >= 0 && explored(hud, PF(a, 0x1C), PF(a, 0x20))) ct_add(PF(a, 0x1C), PF(a, 0x20), CT_SITE);
+    }
+    if (cfg.cmplair && (n = (int)P32(a, 0x28)) > 0 && n <= 256 && (l = (BYTE **)P32(a, 0x34)) && rd(l, n * 4))
+        for (i = 0; i < n; i++) {
+            BYTE *q = l[i], *e;
+            if (!q || !rd(q, 0x80) || !(e = (BYTE *)P32(q, 8)) || !rd(e, 0x150) || is_dead(e) || ((int (__fastcall *)(void*))0x5921D0)(q) != 3) continue;
+            if (P8(hud, 0x3659) || explored(hud, PF(e, 0x144), PF(e, 0x148))) ct_add(PF(e, 0x144), PF(e, 0x148), CT_LAIR);   /* +0x3659: spell DETECT LAIRS */
+        }
+    if (!cfg.cmpitem && !g_nmty) return;
+    item_types();
+    if (!(h = (BYTE *)P32(g_app, 0x50)) || !rd(h + 4, 0x18)) return;
+    h += 4; nb = (int)P32(h, 0x14); bk = (BYTE **)P32(h, 0x10);
+    if (nb <= 0 || nb > 65536 || !bk || !rd(bk, nb * 4)) return;
+    for (b = 0; b < nb && g_nct < CMAX; b++) {
+        BYTE *nd = bk[b];
+        while (nd && rd(nd, 8) && guard++ < 100000) {
+            BYTE *it = (BYTE *)P32(nd, 4), *e; int ty, k;
+            nd = (BYTE *)P32(nd, 0);
+            if (!it || !rd(it, 8) || !(e = (BYTE *)P32(it, 4)) || !rd(e, 0x150) || !(P32(e, 8) & 8) || (P32(e, 8) & 0x20)) continue;
+            ty = (int)P32(e, 0xB8); if (ty < 0 || ty >= g_ityn) continue;
+            for (k = 0; k < g_nmty; k++) if (g_mty[k] == ty) { if (mt_live(e)) ct_add(PF(e, 0x144), PF(e, 0x148), CT_MIS); break; }
+            if (cfg.cmpitem && g_ity[ty] != 0xFF && !P32(e, 0x98) && explored(hud, PF(e, 0x144), PF(e, 0x148))) ct_add(PF(e, 0x144), PF(e, 0x148), g_ity[ty]);   /* +0x98: carried by a unit */
+        }
+    }
+}
+/* elite marker: only in sight (0x52D1C0 = does the terrain block the line from the camera [App+8]+0x520, as for the game's own markers) */
+static void el_vis(void)
+{
+    BYTE *r = (BYTE *)P32(g_app, 8), *g = (BYTE *)P32(g_app, 0x44), *ter; int i; float p[3];
+    if (!r || !rd(r + 0x520, 12) || !g || !rd(g, 8) || !(ter = (BYTE *)P32(g, 4))) return;
+    for (i = 0; i < g_nel; i++) {
+        BYTE *e = g_el[i].e;
+        if (!rd(e, 0x150) || P32(e, 0xB4) != g_el[i].id || (P32(e, 8) & 0x20)) { g_el[i].vis = 0; continue; }
+        p[0] = PF(e, 0x144); p[1] = PF(e, 0x148); p[2] = PF(e, 0x12C);
+        g_el[i].vis = !((BYTE (__thiscall *)(void*, float*, float*, void*, void*))0x52D1C0)(ter, (float *)(r + 0x520), p, 0, 0);
+    }
+}
+
+/* ---- v0.13: spells of the dragon and spell sets. S = U+0xD34: slots +0x10 count / +0x1C Spell*[], book +0x24 / +0x30, Spell+0x64 = force index.
+   The visible slot is only in the HUD entry: HUD+0x38E8 count, +0x38F4 entries: +0 force, +0x11C slot (-1 = book), +0x118 queue number,
+   byte +0xD4 1 = book. Slot 0 is on the right, number key n = slot 12 - n. claude\analyse\zauberplaetze.md ---- */
+static int sp_list(int slots, BYTE ***a)
+{
+    BYTE *s = g_U + 0xD34; int n;
+    if (!g_U || !rd(s, 0x34)) return 0;
+    n = (int)P32(s, slots ? 0x10 : 0x24); *a = (BYTE **)P32(s, slots ? 0x1C : 0x30);
+    return n > 0 && n <= 256 && *a && rd(*a, n * 4) ? n : 0;
+}
+static int sp_has(int slots, int f) { BYTE **a; int n = sp_list(slots, &a), i; for (i = 0; i < n; i++) if (a[i] && rd(a[i], 0x68) && (int)P32(a[i], 0x64) == f) return 1; return 0; }
+static int sp_entries(BYTE **hud, BYTE ***a)   /* HUD entries, 0 = none */
+{
+    BYTE *h = g_app && rd(g_app + 0x5C, 4) ? (BYTE *)P32(g_app, 0x5C) : 0; int n;
+    if (!h || !rd(h + 0x38E8, 0x40)) return 0;
+    n = (int)P32(h, 0x38E8); *a = (BYTE **)P32(h, 0x38F4); *hud = h;
+    return n > 0 && n <= 512 && *a && rd(*a, n * 4) ? n : 0;
+}
+static BYTE *sp_entry(int f)
+{
+    BYTE *h, **a; int n = sp_entries(&h, &a), i;
+    for (i = 0; i < n; i++) if (a[i] && rd(a[i], 0x120) && (int)P32(a[i], 0) == f) return a[i];
+    return 0;
+}
+static char g_msg[64]; static int g_msgt;   /* footer message (defined with the input code) */
+static int g_req_set, g_setn[NSET], g_settype = -1;
+/* ---- v0.14: name of the enemy in front of the dragon, because the game never tells what its monsters are called. For 5 s the unit hit last,
+   otherwise the enemy closest to the dragon's direction: 0x416590 thiscall(U, E) = |angle| in degrees (same function as auto target, needs [U+0xF88]). ---- */
+static int tn_ok(BYTE *e, DWORD id)
+{
+    BYTE *h; return e && e != g_E && rd(e, 0x150) && P32(e, 0xB4) == id && (P32(e, 8) & 8) && !(P32(e, 8) & 0x20) && (h = (BYTE *)P32(e, 0xC8)) && rd(h, 0x10) && PF(h, 8) > 0 && PF(h, 0xC) > 0;
+}
+static void tn_tick(void)
+{
+    static BYTE *tl[256]; static DWORD tid[256], tt; static int tn;   /* v0.15: the full search only every 600 ms, in between the units are checked by ID */
+    BYTE **l, *best = 0; int n, i; float bs = 1e9f;
+    if (g_lh.e && GetTickCount() - g_lh.t < 5000 && tn_ok(g_lh.e, g_lh.id) && P32(g_lh.e, 0x120) != 2) best = g_lh.e;
+    else if (g_E && rd(g_E, 0x150) && rd(g_U + 0xF88, 4) && P32(g_U, 0xF88) && rd((BYTE *)P32(g_U, 0xF88), 0x130)) {
+        if (!tt || GetTickCount() - tt >= 600) { tt = GetTickCount() | 1; tn = area_list(&l); for (i = 0; i < tn; i++) { tl[i] = l[i]; tid[i] = P32(l[i], 0xB4); } }
+        n = tn; l = tl;
+        for (i = 0; i < n; i++) {
+            if (!tn_ok(l[i], tid[i])) continue;
+            float dx = PF(l[i], 0x144) - PF(g_E, 0x144), dy = PF(l[i], 0x148) - PF(g_E, 0x148), d2 = dx * dx + dy * dy, a, k;
+            if (d2 > 90000.0f) continue;
+            a = ((float (__thiscall *)(void*, void*))0x416590)(g_U, l[i]); if (!(a < 15.0f)) continue;
+            k = a + fsqrt(d2) * 0.05f; if (k < bs) { bs = k; best = l[i]; }
+        }
+    }
+    if (!best) { g_tn.e = 0; return; }
+    if (best != g_tn.e || P32(best, 0xB4) != g_tn.id) { g_tn.e = best; g_tn.id = P32(best, 0xB4); }
+    {   /* behind a mountain: no name (same test as el_vis) */
+        BYTE *r = (BYTE *)P32(g_app, 8), *g = (BYTE *)P32(g_app, 0x44), *ter; float p[3];
+        g_tn.t = 0;
+        if (!r || !rd(r + 0x520, 12) || !g || !rd(g, 8) || !(ter = (BYTE *)P32(g, 4))) return;
+        p[0] = PF(best, 0x144); p[1] = PF(best, 0x148); p[2] = PF(best, 0x12C);
+        g_tn.t = !((BYTE (__thiscall *)(void*, float*, float*, void*, void*))0x52D1C0)(ter, (float *)(r + 0x520), p, 0, 0);
+        if (g_tn.t) g_tntype = (int)P32(best, 0xB8);
+    }
+}
+static int tn_on(void) { return cfg.tname && g_tn.e && g_tn.t && in_world(); }
+static void set_name(char *o, int k) { wsprintfA(o, "%.24s_%d", type_name((int)P32(g_E, 0xB8)), k + 1); }   /* sets belong to the dragon type */
+static int set_read(int k, int *wf, int *ws)   /* "slot:Force|slot:Force" -> force index + slot; returns the number */
+{
+    char key[40], b[640], *p = b; int n = 0;
+    set_name(key, k); GetPrivateProfileStringA("SpellSets", key, "", b, sizeof(b), g_ini);
+    while (*p && n < 12) {
+        int sl = 0; char *nm;
+        while (*p >= '0' && *p <= '9') sl = sl * 10 + (*p++ - '0');
+        if (*p != ':') break;
+        nm = ++p; while (*p && *p != '|') p++;
+        if (*p) *p++ = 0;
+        if ((wf[n] = force_find(nm)) >= 0) ws[n++] = sl;
+    }
+    return n;
+}
+static int set_save(int k)
+{
+    char key[40], b[640]; BYTE *h, **a; int ne = sp_entries(&h, &a), n = 0, i;
+    b[0] = 0;
+    for (i = 0; i < ne && n < 12; i++) {
+        int f; if (!a[i] || !rd(a[i], 0x120) || (int)P32(a[i], 0x11C) < 0 || !sp_has(1, f = (int)P32(a[i], 0))) continue;
+        wsprintfA(b + slen(b), "%s%d:%.44s", n ? "|" : "", (int)P32(a[i], 0x11C), force_name(f)); n++;
+    }
+    set_name(key, k); if (n) WritePrivateProfileStringA("SpellSets", key, b, g_ini);
+    return n;
+}
+static int sp_free(BYTE *h, int want, int ns)   /* wanted slot if free, else the first free one, -1 = none */
+{
+    if (want >= 0 && want < ns && !((BYTE *(__thiscall *)(void*, int))0x4E7150)(h, want)) return want;
+    want = ((int (__thiscall *)(void*))0x4E7100)(h); return want >= 0 && want < ns ? want : -1;
+}
+static void set_apply(int k)
+{
+    int (__thiscall *mv)(void*, int, int) = (int (__thiscall *)(void*, int, int))0x42A690;   /* (team, force, to slot): 0 = refused */
+    int wf[12], ws[12], n, ne, ns, i, j, put = 0, miss = 0; BYTE *h, **a;
+    n = set_read(k, wf, ws); ne = sp_entries(&h, &a); ns = ne ? (int)P32(h, 0x390C) : 0;
+    if (!n || ns <= 0 || ns > 32) { wsprintfA(g_hmsg, TR("ZAUBER-SATZ %d IST LEER", "SPELL SET %d IS EMPTY"), k + 1); return; }
+    if (P32(g_U, 0xFE0) == 1) ((void (__thiscall *)(void*))0x42B180)(g_P);   /* a spell is selected: deselect */
+    for (i = 0; i < ne; i++) {                  /* 1. spells that are not in the set go to the book */
+        BYTE *e = a[i]; int f;
+        if (!e || !rd(e, 0x120) || (int)P32(e, 0x11C) < 0 || !sp_has(1, f = (int)P32(e, 0))) continue;
+        for (j = 0; j < n; j++) if (wf[j] == f) break;
+        if (j < n || !mv(g_P, f, 0)) continue;
+        P32(e, 0x11C) = P32(e, 0x118) = (DWORD)-1; P8(e, 0xD4) = 1;
+        if (P32(h, 0x3910) == (DWORD)f) { P32(h, 0x3914) = (DWORD)f; P32(h, 0x3910) = (DWORD)-1; ((void (__thiscall *)(void*))0x42B180)(g_P); }
+    }
+    for (j = 0; j < n; j++) { BYTE *e = sp_entry(wf[j]); if (e && sp_has(1, wf[j])) P32(e, 0x11C) = (DWORD)-1; }   /* 2. staying spells only move, they keep their charge */
+    for (j = 0; j < n; j++) { BYTE *e = sp_entry(wf[j]); int sl; if (e && sp_has(1, wf[j]) && (sl = sp_free(h, ws[j], ns)) >= 0) { P32(e, 0x11C) = (DWORD)sl; put++; } }
+    for (j = 0; j < n; j++) {                   /* 3. the rest comes from the book */
+        BYTE *e = sp_entry(wf[j]); int sl;
+        if (sp_has(1, wf[j])) continue;
+        if (!e || !sp_has(0, wf[j]) || (sl = sp_free(h, ws[j], ns)) < 0 || !mv(g_P, wf[j], 1)) { miss++; continue; }
+        P32(e, 0x11C) = (DWORD)sl; P8(e, 0xD4) = 0; put++;
+    }
+    ((void (__thiscall *)(void*))0x4EB750)(h);  /* new layout */
+    if (miss) wsprintfA(g_hmsg, TR("ZAUBER-SATZ %d: %d ZAUBER, %d FEHLEN", "SPELL SET %d: %d SPELLS, %d MISSING"), k + 1, put, miss);
+    else wsprintfA(g_hmsg, TR("ZAUBER-SATZ %d: %d ZAUBER", "SPELL SET %d: %d SPELLS"), k + 1, put);
+}
+static void set_tick(void)   /* do_requests: waits until no spell is being cast and no mouse button is held */
+{
+    static int wait; int k = g_req_set - 1; BYTE *w;
+    if (!g_req_set) { wait = 0; return; }
+    if (!g_U || !g_E || !g_P || !in_world() || !(w = (BYTE *)P32(g_app, 0x1C)) || !rd(w + 0x28, 4) || P32(w, 0x28) || P8(g_app, 0xA1)) { g_req_set = 0; return; }   /* not in the tutorial, not while transformed */
+    if ((P32(g_U, 0xF08) || (GetAsyncKeyState(1) & 0x8000) || (GetAsyncKeyState(2) & 0x8000)) && ++wait < 180) return;
+    g_req_set = 0;
+    if (wait >= 180) scpy(g_hmsg, TR("ZAUBER-SATZ: GERADE NICHT MOEGLICH", "SPELL SET: NOT POSSIBLE RIGHT NOW")); else set_apply(k);
+    wait = 0; g_hmsgt = GetTickCount() + 2500; if (!g_hmsgt) g_hmsgt = 1; scpy(g_msg, g_hmsg); g_msgt = 180;
+}
+/* full tooltip of the game for a spell (level, power, capacity, distance, times, description): 0x42D4D0(TeamMgr, GString *out, force) */
+static char g_sptxt[1600]; static int g_spf = -1, g_req_spt;
+static void sp_text(void)
+{
+    struct { char *p; int len; } gs = { 0, 0 }; BYTE *g; int f = g_req_spt - 1;
+    g_req_spt = 0; g_sptxt[0] = 0;
+    if (!g_U || !g_E || !force_get(f) || !(g = (BYTE *)P32(g_app, 0x44)) || !rd(g + 0x28, 4) || !P32(g, 0x28)) return;
+    ((void *(__thiscall *)(void*, void*, int))0x42D4D0)((void *)P32(g, 0x28), &gs, f);
+    if (gs.p && rd(gs.p, 1)) gtext(g_sptxt, sizeof(g_sptxt), gs.p, 0);
+    ((void (__fastcall *)(void*))0x4A7F10)(&gs);
 }
 
 /* ---- per frame (game thread, Present) ---- */
@@ -969,7 +1399,7 @@ static void km_save(KMAP *k)
     wsprintfA(key, "%08X_%d", k->sem, k->app);
     if (k->map < 0) WritePrivateProfileStringA("Keys", key, 0, g_ini); else ini_set("Keys", key, k->map);
 }
-#define CAP_OPEN 1000   /* g_capture value for "key to open the menu" */
+#define CAP_OPEN 1000   /* g_capture value for "key to open the menu"; v0.13: + 1..NSET = key of a spell set */
 static int g_kd;
 static void vk_label(int vk, char *out)   /* name of a VK key for display */
 {
@@ -978,8 +1408,9 @@ static void vk_label(int vk, char *out)   /* name of a VK key for display */
 }
 static void km_capture_poll(void)
 {
-    static BYTE prev[256]; int vk;
-    if (g_capture < 0) { for (vk = 0; vk < 256; vk++) prev[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0; return; }
+    static BYTE prev[256]; static int armed; int vk;
+    if (g_capture < 0) { armed = 0; return; }   /* only ask Windows for all keys while a key is being assigned (was every frame) */
+    if (!armed) { armed = 1; for (vk = 0; vk < 256; vk++) prev[vk] = (GetAsyncKeyState(vk) & 0x8000) != 0; return; }
     for (vk = 8; vk < 256; vk++) {
         int d = (GetAsyncKeyState(vk) & 0x8000) != 0;
         if (d && !prev[vk] && !(vk >= 0x10 && vk <= 0x12) && vk != cfg.key) {
@@ -987,6 +1418,12 @@ static void km_capture_poll(void)
             else if (g_capture == CAP_OPEN) { char nm[16];
                 cfg.key = vk; ini_set("ScaleUp", "Key", vk); g_kd = 1;   /* g_kd: a new key does not close the menu immediately */
                 vk_label(vk, nm); wsprintfA(g_msg, TR("MENUE-TASTE: %s", "MENU KEY: %s"), nm); g_msgt = 180; g_capture = -1; }
+            else if (g_capture > CAP_OPEN && g_capture <= CAP_OPEN + NSET) { char nm[16], kn[8]; int k = g_capture - CAP_OPEN - 1, o;   /* v0.13: Delete / Backspace = no key */
+                if (vk == 0x2E || vk == 0x08) vk = 0;
+                for (o = 0; o < NSET; o++) if (o != k && vk && g_setkey[o] == vk) { g_setkey[o] = 0; wsprintfA(kn, "Key%d", o + 1); ini_set("SpellSets", kn, 0); }
+                g_setkey[k] = vk; wsprintfA(kn, "Key%d", k + 1); ini_set("SpellSets", kn, vk);
+                if (vk) vk_label(vk, nm); else scpy(nm, "-");
+                wsprintfA(g_msg, TR("SATZ %d: TASTE %s", "SET %d: KEY %s"), k + 1, nm); g_msgt = 180; g_capture = -1; if (!vk) { g_capblock = 20; prev[0x2E] = prev[0x08] = 1; return; } }
             else { int dik = vk_to_dik(vk);
                 if (dik > 0 && g_capture < g_nkm) { KMAP *k = &g_km[g_capture]; char nm[16]; int o, old = k->map >= 0 ? k->map : k->orig;
                     for (o = 0; o < g_nkm; o++) {            /* key already in use -> swap */
@@ -1314,7 +1751,17 @@ static void tab_diff(int x, int y, int w)
         y += 2 * s;
         wsprintfA(l, TR("LAIR-TEMPO (BAU + PRODUKTION): x%d.%d", "LAIR SPEED (BUILD + PRODUCTION): x%d.%d"), lt_f[cfg.lairsp] / 100, lt_f[cfg.lairsp] % 100 / 10);
         text(x, y, l, cfg.lairsp ? 0xFFFFFFFF : 0xFFA0A0A0); y += lh;
-        cfg.lairsp = slider(1073741824, x + 3 * s, y + 3 * s, w - 6 * s, NLT, cfg.lairsp);
+        cfg.lairsp = slider(1073741824, x + 3 * s, y + 3 * s, w - 6 * s, NLT, cfg.lairsp); y += lh + 5 * s;
+    }
+    {   /* v0.13: elite enemies */
+        int n;
+        sect(x, &y, w, TR("ELITE-GEGNER", "ELITE ENEMIES"));
+        if (!cfg.elch) scpy(l, TR("HAEUFIGKEIT: AUS", "CHANCE: OFF")); else wsprintfA(l, TR("HAEUFIGKEIT: %d %% DER MONSTER", "CHANCE: %d %% OF MONSTERS"), el_ch[cfg.elch]);
+        text(x, y, l, cfg.elch ? 0xFFFFFFFF : 0xFFA0A0A0); cfg.elch = slider(16384, sx, y + 3 * s, sw, NELC, cfg.elch); y += lh + 4 * s;
+        wsprintfA(l, TR("STAERKE: HP X%d, SCHADEN X%d.%02d", "STRENGTH: HP X%d, DAMAGE X%d.%02d"), el_f[cfg.elst].hp / 100, el_f[cfg.elst].dmg / 100, el_f[cfg.elst].dmg % 100);
+        text(x, y, l, cfg.elch ? 0xFFFFFFFF : 0xFFA0A0A0); cfg.elst = slider(32768, sx, y + 3 * s, sw, NELS, cfg.elst); y += lh + 4 * s;
+        n = toggle(x, y, w, TR("ELITE-GEGNER IM SPIEL MARKIEREN", "MARK ELITE ENEMIES IN GAME"), cfg.elmark); if (n != cfg.elmark) { cfg.elmark = n; ini_set("Elite", "EliteMarker", n); } y += lh + 3 * s;
+        wsprintfA(l, TR("BELOHNUNG: XP X%d, ZAEHLT 3-FACH FUER BOUNTY UND ALS STERN-GEGNER.", "REWARD: XP X%d, COUNTS 3 TIMES FOR BOUNTY AND AS STAR ENEMY."), el_f[cfg.elst].xp / 100); text(x, y, l, 0xFF909090);
     }
 }
 static int g_kmpage;
@@ -1645,6 +2092,12 @@ static const struct { int *v; const char *sec, *key; int nmax; } prof_f[] = {   
     { &cfg.dms, "Difficulty", "EnemyMoveSpeed", NDIF }, { &cfg.drg, "Difficulty", "EnemyRegen", NDIF }, { &cfg.dxp, "Difficulty", "XPReward", NDIF },
     { &cfg.lairnb, "Difficulty", "LairsIgnoreTown", 0 }, { &cfg.lairsp, "Difficulty", "LairSpeed", NLT },
     { &cfg.buff, "Buffs", "Display", 0 }, { &cfg.bufpos, "Buffs", "Position", NBP }, { &cfg.bufsz, "Buffs", "Size", NBS },
+    /* v0.13 */
+    { &cfg.asint, "Autosave", "AutosaveInterval", NASI }, { &cfg.asslots, "Autosave", "AutosaveSlots", NASL },
+    { &cfg.cmp, "Compass", "Compass", 0 }, { &cfg.cmptown, "Compass", "CompassTown", 0 }, { &cfg.cmplair, "Compass", "CompassLairs", 0 },
+    { &cfg.cmpitem, "Compass", "CompassItems", 0 }, { &cfg.cmpmis, "Compass", "CompassMission", 0 },
+    { &cfg.cmppos, "Compass", "CompassPosition", 2 }, { &cfg.cmpsz, "Compass", "CompassSize", NBS },
+    { &cfg.elch, "Elite", "EliteChance", NELC }, { &cfg.elst, "Elite", "EliteStrength", NELS }, { &cfg.elmark, "Elite", "EliteMarker", 0 }, { &cfg.tname, "Bestiary", "EnemyNames", 0 },
 };
 #define NPF ((int)(sizeof(prof_f) / sizeof(prof_f[0])))
 static void prof_name(int k, char *out)
@@ -1701,6 +2154,20 @@ static void tab_extra(int x, int y, int w)
         scpy(g_msg, TR("STATISTIK ZURUECKGESETZT", "STATISTICS RESET")); g_msgt = 180; }
     y += lh + 4 * s;
     text(x, y, TR("KILLS: TOD DURCH DRACHEN-SCHADEN. EIGENE ZAEHLUNG (SCALEUP.INI).", "KILLS: DEATH BY DRAGON DAMAGE. OWN COUNT (SCALEUP.INI)."), 0xFF707070);
+    y += lh + 8 * s;
+    {   /* v0.13: autosave */
+        char t[96]; int sx = x + w * 11 / 20, sw = w - (sx - x) - 6 * s, left;
+        sect(x, &y, w, TR("AUTOMATISCH SPEICHERN", "AUTOSAVE"));
+        if (!cfg.asint) scpy(t, TR("ALLE: AUS", "EVERY: OFF")); else wsprintfA(t, TR("ALLE: %d MINUTEN SPIELZEIT", "EVERY: %d MINUTES OF PLAY"), as_min[cfg.asint]);
+        text(x, y, t, cfg.asint ? 0xFFFFFFFF : 0xFFA0A0A0); cfg.asint = slider(65536, sx, y + 3 * s, sw, NASI, cfg.asint); y += lh + 4 * s;
+        wsprintfA(t, TR("SPIELSTAENDE IM WECHSEL: %d", "SAVES IN ROTATION: %d"), cfg.asslots + 1); text(x, y, t, cfg.asint ? 0xFFFFFFFF : 0xFFA0A0A0);
+        cfg.asslots = slider(131072, sx, y + 3 * s, sw, NASL, cfg.asslots); y += lh + 4 * s;
+        if (button(x, y, 20 * 6 * s, lh + s, TR("JETZT SPEICHERN", "SAVE NOW"), g_U != 0 && !net_state() && !g_as_now)) { g_as_now = 1; scpy(g_msg, TR("SPEICHERT, SOBALD DAS MENUE ZU IST", "SAVES AS SOON AS THE MENU IS CLOSED")); g_msgt = 240; }
+        if (cfg.asint && g_U) { left = as_min[cfg.asint] * 60 - (int)(g_as_ms / 1000); if (left < 0) left = 0; wsprintfA(t, TR("NAECHSTER IN %d:%02d", "NEXT IN %d:%02d"), left / 60, left % 60); text(x + 22 * 6 * s, y + 2 * s, t, 0xFFC0C0C0); }
+        y += lh + 5 * s;
+        wrap_text(x, &y, w, TR("DATEIEN: SAVES/SCALEUP AUTO 1-5.SAV. WARTET BEI KAMPF, DIALOG UND UNTER 25 % LEBEN. NICHT IM TUTORIAL UND IM NETZSPIEL.",
+                               "FILES: SAVES/SCALEUP AUTO 1-5.SAV. WAITS DURING FIGHTS, DIALOGS AND BELOW 25 % HEALTH. NOT IN THE TUTORIAL AND IN NETWORK GAMES."), 3, 0xFF909090);
+    }
 }
 /* ---- v0.04: bounty tab + HUD ---- */
 static void ch_label(int i, char *o)
@@ -1791,6 +2258,306 @@ static void bty_hud(void)
     rect((float)x, (float)y, (float)w, (float)h, 0x90000000);
     for (i = 0; i < n; i++) text(x + pad, y + pad + i * rh, ln[i], msg && i == n - 1 ? 0xFF80FF80 : i == 0 ? 0xFF60C0FF : 0xFFFFE0A0);
 }
+/* ---- v0.13: compass bar ---- */
+static const DWORD ct_col[NCT] = { 0xFF60E070, 0xFF80A080, 0xFFFF5040, 0xFF60D0FF, 0xFFFFE060, 0xFFE080FF, 0xFFFFB020 };
+static const BYTE ct_ico[NCT][7] = { { 8, 28, 62, 127, 62, 54, 54 }, { 127, 65, 65, 65, 65, 65, 127 }, { 28, 62, 127, 73, 127, 62, 42 }, { 8, 28, 62, 127, 62, 28, 8 },
+                                     { 126, 66, 90, 66, 90, 66, 126 }, { 8, 8, 127, 62, 28, 54, 99 }, { 28, 28, 28, 28, 8, 0, 28 } };
+static const char *const ct_name[2][NCT] = { { "STADT", "BAUPLATZ", "LAIR", "KRISTALL", "ZAUBERROLLE", "ARTEFAKT", "AUFTRAG" }, { "TOWN", "BUILDING SITE", "LAIR", "CRYSTAL", "SPELL SCROLL", "ARTIFACT", "MISSION" } };
+static void icon(int x, int y, const BYTE *g, DWORD c)   /* 7x7 */
+{
+    int r, s = g_s;
+    for (r = 0; r < 7; r++) { int b = 6;
+        while (b >= 0) if (g[r] & (1 << b)) { int st = b; while (b >= 0 && (g[r] & (1 << b))) b--; rect((float)(x + (6 - st) * s), (float)(y + r * s), (float)((st - b) * s), (float)s, c); } else b--; }
+}
+static void cmp_hud(void)
+{
+    static const char *const dn[2][8] = { { "N", "NO", "O", "SO", "S", "SW", "W", "NW" }, { "N", "NE", "E", "SE", "S", "SW", "W", "NW" } };
+    static int drag, ddx, ddy; const float fov = 1.5707963f;   /* 90 degrees to each side */
+    int s = g_s, w = 250 * s, h = 14 * s, x, y, cx, hw = w / 2 - 6 * s, i, j, n = g_nct, mx = -100000, my = 0, over, gm, best = -1, side = 0, ord[CMAX]; float d[CMAX], r[CMAX], ca, bq = 0.16f, mq = 1e30f;
+    BYTE *cam = (BYTE *)P32(g_app, 0x34);
+    if (!cam || !rd(cam, 0xA4)) return;
+    if (g_cfx >= 0) { x = g_cfx * g_uw / 1000; y = g_cfy * g_uh / 1000; } else { x = (g_uw - w) / 2; y = cfg.cmppos ? g_uh - g_uh / 6 : g_uh / 14; }
+    if (g_om && g_orw > 0 && g_orh > 0) { mx = (int)(g_omx * g_gw / g_orw / g_k); my = (int)(g_omy * g_gh / g_orh / g_k); }
+    gm = (int)(8 * s / g_k);   /* v0.15: grab area 8 units larger on the screen at every size */
+    over = mx >= x - gm && mx < x + w + gm && my >= y - gm && my < y + h + gm;
+    if (g_om && g_obtn) { if (!drag && g_opress && over && !g_oover) { drag = 1; ddx = mx - x; ddy = my - y; } if (drag) { x = mx - ddx; y = my - ddy; } }   /* menu open: drag with the mouse */
+    else if (drag) { drag = 0; ini_set("Compass", "X", g_cfx); ini_set("Compass", "Y", g_cfy); }
+    if (x > g_uw - w) x = g_uw - w; if (y > g_uh - h) y = g_uh - h; if (x < 0) x = 0; if (y < 0) y = 0;
+    if (drag) { g_cfx = x * 1000 / g_uw; g_cfy = y * 1000 / g_uh; }
+    if (drag || (g_om && over) || (cfg.visible && cfg.tab == 8)) rect((float)(x - gm / 2), (float)(y - gm / 2), (float)(w + gm / 2 * 2), (float)(h + gm / 2 * 2), drag ? 0x80FFD060 : g_om && over ? 0x60FFD060 : 0x30FFD060);
+    cx = x + w / 2; ca = fatan2(-PF(cam, 0x58), PF(cam, 0x54));   /* north = +x, east = -y */
+    rect((float)x, (float)y, (float)w, (float)h, 0x80000000);
+    for (i = 0; i < 24; i++) {
+        float a = awrap((float)i * 0.26179939f - ca); int px = cx + (int)(a / fov * hw);
+        if (a > fov || a < -fov) continue;
+        if (i % 3) rect((float)px, (float)(y + h - 4 * s), (float)s, (float)(3 * s), 0x80FFFFFF);
+        else text(px - slen(dn[g_en][i / 3]) * 3 * s, y + 4 * s, dn[g_en][i / 3], i % 6 ? 0x90FFFFFF : 0xE0FFFFFF);
+    }
+    for (i = 0; i < n; i++) {   /* far ones first */
+        float dx = g_ct[i].x - PF(g_E, 0x144), dy = g_ct[i].y - PF(g_E, 0x148);
+        d[i] = fsqrt(dx * dx + dy * dy); r[i] = awrap(fatan2(-dy, dx) - ca);
+        for (j = i; j > 0 && d[ord[j - 1]] < d[i]; j--) ord[j] = ord[j - 1];
+        ord[j] = i;
+    }
+    for (j = 0; j < n; j++) {
+        int t; float q; i = ord[j]; t = g_ct[i].t; q = r[i] < 0 ? -r[i] : r[i];
+        if (d[i] < 12) continue;                /* already there */
+        if (t == CT_MIS && d[i] < mq) { mq = d[i]; side = q > fov ? (r[i] < 0 ? -1 : 1) : 0; }
+        if (q > fov) continue;
+        if (q < bq) { bq = q; best = i; }
+        icon(cx + (int)(r[i] / fov * hw) - 3 * s, y + 3 * s, ct_ico[t], (ct_col[t] & 0xFFFFFF) | (d[i] < 400 ? 0xFF000000 : d[i] < 1000 ? 0xC0000000 : 0x90000000));
+    }
+    if (side) text(side < 0 ? x + s : x + w - 6 * s, y + 4 * s, side < 0 ? "<" : ">", ct_col[CT_MIS]);   /* nearest mission target is behind you */
+    rect((float)cx, (float)y, (float)s, (float)(2 * s), 0xFFFFD060); rect((float)cx, (float)(y + h - 2 * s), (float)s, (float)(2 * s), 0xFFFFD060);
+    if (best >= 0) {
+        char l[40]; int lw; wsprintfA(l, "%s %d M", ct_name[g_en][g_ct[best].t], (int)d[best]); lw = slen(l) * 6 * s;
+        rect((float)(cx - lw / 2 - 2 * s), (float)(y + h + s), (float)(lw + 4 * s), (float)(10 * s), 0x80000000); text(cx - lw / 2, y + h + 3 * s, l, ct_col[g_ct[best].t]);
+    }
+}
+static void el_hud(void)   /* v0.13: name and HP bar above elite enemies in sight */
+{
+    BYTE *rn = (BYTE *)P32(g_app, 8); int i, s = g_s;
+    if (!rn || !rd(rn, 0x530)) return;
+    for (i = 0; i < g_nel; i++) {
+        BYTE *e = g_el[i].e, *h; float p[3], o[3], q; int x, y, w = 34 * s;
+        if (!g_el[i].vis || !rd(e, 0x150) || P32(e, 0xB4) != g_el[i].id || !(h = (BYTE *)P32(e, 0xC8)) || !rd(h, 0x10) || PF(h, 8) <= 0 || PF(h, 0xC) <= 0) continue;
+        p[0] = PF(e, 0x144); p[1] = PF(e, 0x148); p[2] = PF(e, 0x12C); o[2] = 0;
+        ((void (__thiscall *)(void*, float*, const float*))0x4B33C0)(rn, o, p);
+        if (!(o[2] > 0) || !(o[0] > 0 && o[0] < g_gw && o[1] > 0 && o[1] < g_gh)) continue;
+        x = (int)(o[0] / g_k) - w / 2; y = (int)(o[1] / g_k) - 26 * s; q = PF(h, 8) / PF(h, 0xC); if (q > 1) q = 1;
+        rect((float)(x - s), (float)(y - s), (float)(w + 2 * s), (float)(13 * s), 0x70000000);
+        text(x + (w - 29 * s) / 2, y, "ELITE", 0xFFFFC040);
+        rect((float)x, (float)(y + 9 * s), (float)w, (float)(2 * s), 0x50FFFFFF); rect((float)x, (float)(y + 9 * s), w * q, (float)(2 * s), 0xFFFF6040);
+    }
+}
+static void tn_hud(void)   /* v0.14: name and HP bar above the enemy in front of the dragon */
+{
+    BYTE *rn = (BYTE *)P32(g_app, 8), *e = g_tn.e, *h; float p[3], o[3], q; char l[64]; int s = g_s, x, y, w, el, lv;
+    if (!rn || !rd(rn, 0x530) || !tn_ok(e, g_tn.id)) return;
+    h = (BYTE *)P32(e, 0xC8); p[0] = PF(e, 0x144); p[1] = PF(e, 0x148); p[2] = PF(e, 0x12C); o[2] = 0;
+    ((void (__thiscall *)(void*, float*, const float*))0x4B33C0)(rn, o, p);
+    if (!(o[2] > 0) || !(o[0] > 0 && o[0] < g_gw && o[1] > 0 && o[1] < g_gh)) return;
+    type_label(l, 40, type_name((int)P32(e, 0xB8))); lv = ent_level(e);
+    if (lv > 1 && lv <= 100) wsprintfA(l + slen(l), TR(" - STUFE %d", " - LEVEL %d"), lv);
+    el = cfg.elmark && el_is(e); w = slen(l) * 6 * s;
+    x = (int)(o[0] / g_k) - w / 2; y = (int)(o[1] / g_k) - (el ? 38 : 26) * s; if (y < 2 * s) y = 2 * s;
+    rect((float)(x - 2 * s), (float)(y - s), (float)(w + 4 * s), (float)((el ? 10 : 13) * s), 0x70000000);
+    text(x, y, l, el ? 0xFFFFC040 : 0xFFFFFFFF);
+    if (el) return;   /* the elite marker has its own HP bar */
+    q = PF(h, 8) / PF(h, 0xC); if (q > 1) q = 1;
+    rect((float)x, (float)(y + 9 * s), (float)w, (float)(2 * s), 0x50FFFFFF); rect((float)x, (float)(y + 9 * s), w * q, (float)(2 * s), 0xFFFF6040);
+}
+static void hmsg_hud(void) { int s = g_s, w = slen(g_hmsg) * 6 * s + 8 * s; rect((float)((g_uw - w) / 2), (float)(g_uh / 5), (float)w, (float)(13 * s), 0x90000000); text((g_uw - w) / 2 + 4 * s, g_uh / 5 + 3 * s, g_hmsg, 0xFFFFE0A0); }
+static void tab_compass(int x, int y, int w)
+{
+    char l[96]; int s = g_s, lh = 10 * s, n, i, bw = 4 * 6 * s, sx = x + w * 11 / 20, sw = w - (sx - x) - 6 * s, fr = g_cfx >= 0, np = -1;
+    static const char *const pn[2][2] = { { "OBEN", "UNTEN" }, { "TOP", "BOTTOM" } };
+    sect(x, &y, w, TR("KOMPASSLEISTE", "COMPASS BAR"));
+#define CROW(lbl, var, key) n = toggle(x, y, w, lbl, cfg.var); if (n != cfg.var) { cfg.var = n; ini_set("Compass", key, n); g_ctt = 0; } y += lh + 3 * s;
+    CROW(TR("KOMPASS IM SPIEL ANZEIGEN", "SHOW COMPASS IN GAME"), cmp, "Compass")
+    CROW(TR("STADT UND BAUPLATZ", "TOWN AND BUILDING SITE"), cmptown, "CompassTown")
+    CROW("LAIRS", cmplair, "CompassLairs")
+    CROW(TR("KRISTALLE, ZAUBERROLLEN, ARTEFAKTE", "CRYSTALS, SPELL SCROLLS, ARTIFACTS"), cmpitem, "CompassItems")
+    CROW(TR("MISSIONSZIELE", "MISSION TARGETS"), cmpmis, "CompassMission")
+#undef CROW
+    if (button(x, y, bw, lh, "<", 1)) np = fr ? cfg.cmppos : !cfg.cmppos;
+    if (fr) scpy(l, TR("POSITION: FREI", "POSITION: FREE")); else wsprintfA(l, "POSITION: %s", pn[g_en][cfg.cmppos]);
+    text(x + (w - slen(l) * 6 * s) / 2, y + 2 * s, l, 0xFFFFFFFF);
+    if (button(x + w - bw, y, bw, lh, ">", 1)) np = fr ? cfg.cmppos : !cfg.cmppos;
+    if (np >= 0) { cfg.cmppos = np; g_cfx = g_cfy = -1; ini_set("Compass", "CompassPosition", np); ini_set("Compass", "X", -1); ini_set("Compass", "Y", -1); }
+    y += lh + 2 * s;
+    {   /* v0.15: sliders for the position (left edge / top edge, 40 steps) */
+        int hs = (g_gh + 240) / 480, uw, uh, mx, my, px, py, cx, cy, nx, ny; float k = buf_pct[cfg.cmpsz] / 100.0f;
+        if (hs < 1) hs = 1;
+        uw = (int)(g_gw / k); uh = (int)(g_gh / k); mx = (uw - 250 * hs) * 1000 / uw; my = (uh - 26 * hs) * 1000 / uh; if (mx < 40) mx = 40; if (my < 40) my = 40;
+        px = g_cfx >= 0 ? g_cfx : (uw - 250 * hs) / 2 * 1000 / uw; py = g_cfx >= 0 ? g_cfy : (cfg.cmppos ? uh - uh / 6 : uh / 14) * 1000 / uh; if (px < 0) px = 0;
+        cx = (px * 40 + mx / 2) / mx; cy = (py * 40 + my / 2) / my; if (cx > 40) cx = 40; if (cy > 40) cy = 40;
+        text(x, y, TR("WAAGERECHT", "HORIZONTAL"), 0xFFFFFFFF); nx = slider(524288, sx, y + 3 * s, sw, 41, cx); y += lh + 6 * s;
+        text(x, y, TR("SENKRECHT", "VERTICAL"), 0xFFFFFFFF); ny = slider(1048576, sx, y + 3 * s, sw, 41, cy); y += lh + 6 * s;
+        if (nx != cx || ny != cy) { g_cfx = nx != cx ? nx * mx / 40 : px; g_cfy = ny != cy ? ny * my / 40 : py; }
+    }
+    text(x, y, TR("ODER DEN GELBEN RAHMEN IM SPIEL MIT DER MAUS ZIEHEN.", "OR DRAG THE YELLOW FRAME IN GAME WITH THE MOUSE."), 0xFF909090); y += lh + 2 * s;
+    wsprintfA(l, TR("GROESSE: %d%%", "SIZE: %d%%"), buf_pct[cfg.cmpsz]); text(x, y, l, 0xFFFFFFFF); cfg.cmpsz = slider(262144, sx, y + 3 * s, sw, NBS, cfg.cmpsz); y += lh + 8 * s;
+    sect(x, &y, w, TR("ZEICHEN", "SYMBOLS"));
+    for (i = 0; i < NCT; i++) {
+        int c = 0, k, xx = x + (i % 2) * (w / 2);
+        for (k = 0; k < g_nct; k++) if (g_ct[k].t == i) c++;
+        icon(xx, y, ct_ico[i], ct_col[i]); if (g_U) wsprintfA(l, "%s (%d)", ct_name[g_en][i], c); else scpy(l, ct_name[g_en][i]);
+        text(xx + 12 * s, y, l, 0xFFD0D0D0); if (i % 2 || i == NCT - 1) y += lh + 2 * s;
+    }
+    y += 4 * s;
+    wrap_text(x, &y, w, TR("DER KOMPASS ZEIGT NUR ORTE, DIE AUF DER MINIMAP SCHON AUFGEDECKT SIND. AUSNAHME: ZIELE DES AKTUELLEN AUFTRAGS. DIE ZAHL UNTER DER LEISTE IST DIE ENTFERNUNG ZUM ZIEL IN DER MITTE. EIN PFEIL AM RAND HEISST: DAS NAECHSTE MISSIONSZIEL LIEGT HINTER DIR.",
+                                    "THE COMPASS ONLY SHOWS PLACES THAT ARE ALREADY UNCOVERED ON THE MINIMAP. EXCEPTION: TARGETS OF THE CURRENT MISSION. THE NUMBER BELOW THE BAR IS THE DISTANCE TO THE TARGET IN THE MIDDLE. AN ARROW AT THE EDGE MEANS: THE NEXT MISSION TARGET IS BEHIND YOU."), 6, 0xFF909090);
+}
+/* ---- v0.13: tab SPELLS: spell sets and the game's own spell texts ---- */
+static void para(int x, int *y, int w, const char *p, int maxl, DWORD c)   /* text with line breaks, wrapped */
+{
+    char l[600]; int y0 = *y;
+    while (*p && maxl > 0) {
+        int n = 0; while (*p == '\r' || *p == '\n') p++;
+        while (p[n] && p[n] != '\r' && p[n] != '\n' && n < 598) { l[n] = p[n]; n++; }
+        l[n] = 0; p += n; y0 = *y; if (n) wrap_text(x, y, w, l, maxl, c);
+        maxl -= (*y - y0) / (10 * g_s); if (!n) break;
+    }
+}
+static void tab_spells(int x, int y, int w, int h, int ingame)
+{
+    static struct { int f, slot; char nm[28]; } sp[128]; static int nsp, page; static DWORD last; DWORD now = GetTickCount();
+    char l[96], kn[16]; int s = g_s, lh = 10 * s, k, i, y1 = y + h, b1 = 10 * 6 * s, b2 = 11 * 6 * s, b3 = 13 * 6 * s, per = 16, cw = w / 2, pages;
+    sect(x, &y, w, TR("ZAUBER-SAETZE", "SPELL SETS"));
+    if (!ingame) { text(x, y, TR("KEIN SPIELER AKTIV", "NO PLAYER ACTIVE"), 0xFF909090); return; }
+    if (g_settype != (int)P32(g_E, 0xB8)) { int wf[12], ws[12]; g_settype = (int)P32(g_E, 0xB8); for (k = 0; k < NSET; k++) g_setn[k] = set_read(k, wf, ws); }
+    for (k = 0; k < NSET; k++) {
+        int bx = x + w - b1 - b2 - b3 - 4 * s;
+        if (g_setn[k]) wsprintfA(l, TR("SATZ %d: %d ZAUBER", "SET %d: %d SPELLS"), k + 1, g_setn[k]); else wsprintfA(l, TR("SATZ %d: LEER", "SET %d: EMPTY"), k + 1);
+        text(x, y + 2 * s, l, g_setn[k] ? 0xFFFFFFFF : 0xFF909090);
+        if (g_capture == CAP_OPEN + 1 + k) scpy(l, TR("TASTE...", "KEY..."));
+        else { if (g_setkey[k]) vk_label(g_setkey[k], kn); else scpy(kn, "-"); wsprintfA(l, TR("TASTE: %.7s", "KEY: %.8s"), kn); }
+        if (button(bx, y, b3, lh, l, 1)) g_capture = g_capture == CAP_OPEN + 1 + k ? -1 : CAP_OPEN + 1 + k;
+        if (button(bx + b3 + 2 * s, y, b1, lh, TR("SPEICHERN", "SAVE"), 1)) { g_setn[k] = set_save(k);
+            if (g_setn[k]) wsprintfA(g_msg, TR("SATZ %d: %d ZAUBER GESPEICHERT", "SET %d: %d SPELLS SAVED"), k + 1, g_setn[k]); else scpy(g_msg, TR("KEINE ZAUBER AUF DEN PLAETZEN", "NO SPELLS IN THE SLOTS")); g_msgt = 180; }
+        if (button(bx + b3 + b1 + 4 * s, y, b2, lh, TR("ANWENDEN", "APPLY"), g_setn[k] > 0)) g_req_set = k + 1;
+        y += lh + 3 * s;
+    }
+    text(x, y, g_capture > CAP_OPEN ? TR("TASTE DRUECKEN. ESC = ABBRECHEN, ENTF = KEINE TASTE.", "PRESS A KEY. ESC = CANCEL, DEL = NO KEY.")
+                                    : TR("SPEICHERN = BELEGTE PLAETZE MERKEN. NEUE ZAUBER MUESSEN ERST AUFLADEN.", "SAVE = REMEMBER THE SLOTS. NEWLY PLACED SPELLS HAVE TO CHARGE FIRST."), 0xFF909090); y += lh + 6 * s;
+    if (now - last > 1000 || !nsp) {   /* list of the known spells: slots first (key 1..12), then the book */
+        BYTE **a; int in, n, j; last = now; nsp = 0;
+        for (in = 1; in >= 0; in--) { int st = nsp; n = sp_list(in, &a);
+            for (i = 0; i < n && nsp < 128; i++) {
+                int f, sl; BYTE *fo, *e; const char *id; char nm[28];
+                if (!a[i] || !rd(a[i], 0x68) || !(fo = force_get(f = (int)P32(a[i], 0x64)))) continue;
+                id = (const char *)P32(fo, 0x6C); if (!id || !rd(id, 2) || !lstrcmpiA(id, "Replacement")) continue;
+                e = sp_entry(f); sl = in && e ? (int)P32(e, 0x11C) : -1; gtext(nm, sizeof(nm), gstr(id), 1);
+                for (j = nsp; j > st && (in ? sp[j - 1].slot < sl : lstrcmpiA(sp[j - 1].nm, nm) > 0); j--) sp[j] = sp[j - 1];
+                sp[j].f = f; sp[j].slot = sl; scpy(sp[j].nm, nm); nsp++; } }
+    }
+    pages = (nsp + per - 1) / per; if (pages < 1) pages = 1; if (page >= pages) page = pages - 1;
+    wsprintfA(l, TR("ZAUBER-INFO: %d BEKANNT", "SPELL INFO: %d KNOWN"), nsp); sect(x, &y, w, l);
+    for (i = 0; i < per && page * per + i < nsp; i++) {
+        int q = page * per + i, xx = x + (i % 2) * cw, yy = y + (i / 2) * lh;
+        if (hit(xx, yy, cw - 2 * s, lh)) { rect((float)xx, (float)yy, (float)(cw - 2 * s), (float)lh, 0x40FFD060); if (g_click) { g_spf = sp[q].f; g_req_spt = g_spf + 1; } }
+        if (sp[q].f == g_spf) rect((float)xx, (float)yy, (float)(cw - 2 * s), (float)lh, 0x50E0A040);
+        if (sp[q].slot >= 0) wsprintfA(l, "%2d %s", 12 - sp[q].slot, sp[q].nm); else wsprintfA(l, "-  %s", sp[q].nm);
+        text(xx + s, yy + 2 * s, l, sp[q].slot >= 0 ? 0xFFFFE0A0 : 0xFFA0A0A0);
+    }
+    y += per / 2 * lh + 3 * s;
+    if (pages > 1) {
+        if (button(x, y, 4 * 6 * s, lh, "<", page > 0)) page--;
+        wsprintfA(l, TR("SEITE %d / %d", "PAGE %d / %d"), page + 1, pages); text(x + (w - slen(l) * 6 * s) / 2, y + 2 * s, l, 0xFFC0C0C0);
+        if (button(x + w - 4 * 6 * s, y, 4 * 6 * s, lh, ">", page + 1 < pages)) page++;
+        y += lh + 3 * s;
+    }
+    if (g_spf >= 0 && g_sptxt[0]) para(x, &y, w, g_sptxt, (y1 - y) / lh, 0xFFFFFFFF);
+    else text(x, y + 2 * s, TR("ZAUBER ANKLICKEN = STUFE, STAERKE, REICHWEITE, TEXT. ZAHL = TASTE.", "CLICK A SPELL = LEVEL, POWER, DISTANCE, TEXT. NUMBER = KEY."), 0xFF909090);
+}
+/* ---- v0.13: tab BESTIARY: values of monsters, humans and lairs from the game's own tables (claude\analyse\zauberwerte.md) ---- */
+static short g_bl[3][160]; static int g_bn[3], g_bc, g_bp[3], g_bs[3] = { -1, -1, -1 }; static BYTE *g_bdb;
+static int pre_ci(const char *t, const char *k) { while (*k) if (lc(*t++) != lc(*k++)) return 0; return 1; }
+static void bst_build(void)
+{
+    BYTE *db = (BYTE *)P32(g_app, 0x4C); int i, n = type_num(), c, j;
+    if (db == g_bdb && g_bn[0]) return;
+    g_bdb = db; g_bn[0] = g_bn[1] = g_bn[2] = 0; g_bs[0] = g_bs[1] = g_bs[2] = -1;
+    for (i = 0; i < n; i++) {
+        BYTE *t = type_get(i), *v; const char *g, *nm;
+        if (!t || !(v = (BYTE *)P32(t, 0x20)) || !rd(v, 12) || PF(v, 0) <= 0) continue;
+        nm = type_name(i); g = (const char *)P32(t, 0x94); if (!g || !rd(g, 2)) g = "";
+        if (P32(t, 0x80)) c = 2; else if (pre_ci(g, "People")) c = 1;
+        else if (pre_ci(g, "Monsters") || pre_ci(g, "NPC") || (pre_ci(g, "Birds") && PF(v, 8) > 0) || !lstrcmpiA(nm, "Meduza")) c = 0; else continue;
+        for (j = 0; j < g_bn[c]; j++) if (!lstrcmpiA(type_name(g_bl[c][j]), nm)) break;
+        if (j < g_bn[c] || g_bn[c] >= 160) continue;
+        for (j = g_bn[c]++; j > 0 && lstrcmpiA(type_name(g_bl[c][j - 1]), nm) > 0; j--) g_bl[c][j] = g_bl[c][j - 1];
+        g_bl[c][j] = (short)i;
+    }
+}
+static int def_pct(int n)   /* armour / resistance value -> percent, same steps as Unit::GetArmor 0x415B50 */
+{
+    static const struct { short lim, f; } st[] = { { 60, 500 }, { 90, 444 }, { 150, 333 }, { 300, 200 }, { 450, 156 }, { 600, 133 }, { 900, 100 }, { 1500, 67 } }; int i;
+    if (n <= 0) return 0;
+    for (i = 0; i < 8; i++) if (n < st[i].lim) return (n * st[i].f + 500) / 1000;
+    return 100;
+}
+static int lair_makes(BYTE *lb, int k, const char **nm)   /* k-th product of a lair: number, 0 = none (+0x18 count, +0x24 array of pointers to { GString name; int number }) */
+{
+    BYTE *p; if (!rd(lb, 0x28) || k >= (int)P32(lb, 0x18) || !(p = (BYTE *)P32(lb, 0x24)) || !rd(p + k * 4, 4) || !(p = (BYTE *)P32(p, k * 4)) || !rd(p, 12)) return 0;
+    *nm = (const char *)P32(p, 0); return *nm && rd(*nm, 2) ? (int)P32(p, 8) : 0;
+}
+static void lex_goto(int type)   /* v0.14: select the entry of this unit type */
+{
+    int c, q, per = 24; const char *nm = type_name(type);
+    for (c = 0; c < 3; c++) for (q = 0; q < g_bn[c]; q++) if (!lstrcmpiA(type_name(g_bl[c][q]), nm)) { g_bc = c; g_bs[c] = q; g_bp[c] = q / per; return; }
+}
+static void tab_lex(int x, int y, int w, int h)
+{
+    static const char *const cn[2][3] = { { "MONSTER", "MENSCHEN", "LAIRS" }, { "MONSTERS", "HUMANS", "LAIRS" } };
+    char l[128], nm[48]; int s = g_s, lh = 10 * s, k, i, per = 24, lw = 25 * 6 * s, dx, dw, y0, c, id; BYTE *t, *v, *a, *g;
+    if (!g_app || !type_num()) { text(x, y, TR("NOCH KEINE SPIELDATEN GELADEN", "NO GAME DATA LOADED YET"), 0xFF909090); return; }
+    bst_build();
+    {   /* v0.14: which enemy was that? */
+        int bw = 44 * 6 * s, n;
+        if (g_tntype >= 0 && type_get(g_tntype)) { type_label(nm, 26, type_name(g_tntype)); wsprintfA(l, TR("ZULETZT GESEHEN: %s", "LAST SEEN: %s"), nm); if (button(x, y, bw, lh, l, 1)) lex_goto(g_tntype); }
+        else button(x, y, bw, lh, TR("ZULETZT GESEHEN: -", "LAST SEEN: -"), 0);
+        n = toggle(x + bw + 4 * s, y, w - bw - 4 * s, TR("NAMEN IM SPIEL", "NAMES IN GAME"), cfg.tname); if (n != cfg.tname) { cfg.tname = n; g_tn.e = 0; ini_set("Bestiary", "EnemyNames", n); }
+        y += lh + 4 * s;
+    }
+    for (k = 0; k < 3; k++) { int bw = (w - 4 * s) / 3; wsprintfA(l, "%s (%d)", cn[g_en][k], g_bn[k]); if (button(x + k * (bw + 2 * s), y, bw, lh + 2 * s, l, g_bc != k)) g_bc = k; }
+    y += lh + 6 * s; y0 = y; c = g_bc; if (g_bp[c] * per >= g_bn[c]) g_bp[c] = 0;
+    for (i = 0; i < per && g_bp[c] * per + i < g_bn[c]; i++) {
+        int q = g_bp[c] * per + i, yy = y + i * lh;
+        if (hit(x, yy, lw, lh)) { rect((float)x, (float)yy, (float)lw, (float)lh, 0x40FFD060); if (g_click) g_bs[c] = q; }
+        if (q == g_bs[c]) rect((float)x, (float)yy, (float)lw, (float)lh, 0x50E0A040);
+        type_label(nm, 25, type_name(g_bl[c][q])); text(x + s, yy + 2 * s, nm, q == g_bs[c] ? 0xFFFFFFFF : 0xFFC0C0C0);
+    }
+    if (g_bn[c] > per) {
+        int yy = y + per * lh + 2 * s; if (button(x, yy, 4 * 6 * s, lh, "<", g_bp[c] > 0)) g_bp[c]--;
+        wsprintfA(l, "%d / %d", g_bp[c] + 1, (g_bn[c] + per - 1) / per); text(x + (lw - slen(l) * 6 * s) / 2, yy + 2 * s, l, 0xFFC0C0C0);
+        if (button(x + lw - 4 * 6 * s, yy, 4 * 6 * s, lh, ">", (g_bp[c] + 1) * per < g_bn[c])) g_bp[c]++;
+    }
+    dx = x + lw + 6 * s; dw = w - lw - 6 * s; y = y0;
+    if (g_bs[c] < 0) { wrap_text(dx, &y, dw, TR("LINKS EINEN EINTRAG ANKLICKEN. DIE WERTE KOMMEN DIREKT AUS DEN SPIELDATEN.", "CLICK AN ENTRY ON THE LEFT. THE VALUES COME DIRECTLY FROM THE GAME DATA."), 4, 0xFF909090); return; }
+    id = g_bl[c][g_bs[c]]; t = type_get(id); if (!t || !(v = (BYTE *)P32(t, 0x20)) || !rd(v, 12)) return;
+    type_label(nm, 40, type_name(id)); sect(dx, &y, dw, nm);
+#define LROW(...) { wsprintfA(l, __VA_ARGS__); text(dx, y, l, 0xFFE0E0E0); y += lh + s; }
+    LROW(TR("LEBENSPUNKTE: %d", "HIT POINTS: %d"), (int)PF(v, 0))
+    if (c < 2) { text(dx, y, TR("JE STERN +50 % LEBENSPUNKTE UND XP X STUFE", "EACH STAR +50 % HIT POINTS, XP X LEVEL"), 0xFF909090); y += lh + s; }
+    if (c < 2 && cfg.dhp != DIF1) LROW(TR("MIT DEINER SCHWIERIGKEIT: %d", "WITH YOUR DIFFICULTY: %d"), (int)(PF(v, 0) * dif_f[cfg.dhp] / 100))
+    if (PF(v, 4) > 0) LROW(TR("REGENERATION: %d.%02d PRO SEKUNDE", "REGENERATION: %d.%02d PER SECOND"), (int)PF(v, 4), (int)(PF(v, 4) * 100) % 100)
+    LROW("XP: %d", (int)PF(v, 8))
+    g = (BYTE *)P32(g_app, 0x44); a = 0;
+    if (c < 2 && g && rd(g + 0x28, 4) && P32(g, 0x28)) a = ((BYTE *(__thiscall *)(void*, void*))0x42D750)((void *)P32(g, 0x28), t + 0x54);   /* values of the AI description, only with a game loaded */
+    if (a && rd(a, 0x100)) {
+        BYTE *m; int n, wp, o; float sp = 0;
+        y += 2 * s;
+        LROW(TR("RUESTUNG: %d (%d%%)  RESISTENZ: %d (%d%%)", "ARMOR: %d (%d%%)  RESISTANCE: %d (%d%%)"), (int)P32(a, 0xE0), def_pct((int)P32(a, 0xE0)), (int)P32(a, 0xF4), def_pct((int)P32(a, 0xF4)))
+        LROW(TR("KRAFT: %d", "POWER: %d"), (int)P32(a, 0xD4))
+        n = (int)P32(a, 0x74); m = (BYTE *)P32(a, 0x6C);
+        if (n > 0 && n <= 64 && m && rd(m, n * 0x10)) for (i = 0; i < n; i++) if (PF(m, i * 0x10) > sp && PF(m, i * 0x10) < 1000) sp = PF(m, i * 0x10);
+        if (sp > 0) LROW(TR("TEMPO: BIS %d.%d", "SPEED: UP TO %d.%d"), (int)sp, (int)(sp * 10) % 10)
+        LROW(TR("SICHT: %d   GEHOER: %d", "SIGHT: %d   HEARING: %d"), (int)PF(a, 0x38), (int)PF(a, 0x3C))
+        for (wp = 0, o = 0x78; o <= 0x80; o += 8) {   /* +0x78 magic / +0x80 real weapons: force index array, count behind it */
+            BYTE *fl = (BYTE *)P32(a, o), *fo; n = (int)P32(a, o + 4);
+            if (n <= 0 || n > 32 || !fl || !rd(fl, n * 4)) continue;
+            for (i = 0; i < n && wp < 6; i++) if ((fo = force_get((int)P32(fl, i * 4)))) {
+                float dm = ((float (__thiscall *)(void*, int, float))0x431650)((void *)P32(g_app, 0x58), (int)P32(fl, i * 4), PF(fo, 0x2C)) * (1.0f + 0.04f * (float)(int)P32(a, 0xD4)); char fn[24];
+                if (!wp) { y += 3 * s; sect(dx, &y, dw, TR("ANGRIFFE (SCHADEN GESCHAETZT)", "ATTACKS (DAMAGE ESTIMATED)")); }
+                type_label(fn, 21, force_name((int)P32(fl, i * 4))); wp++;
+                if (dm > 0 && dm < 100000) LROW(TR("%s: %d, WEITE %d", "%s: %d, RANGE %d"), fn, (int)(dm + 0.5f), (int)PF(fo, 0x20)) else LROW(TR("%s: WEITE %d", "%s: RANGE %d"), fn, (int)PF(fo, 0x20))
+            }
+        }
+    } else if (c < 2) { y += 2 * s; wrap_text(dx, &y, dw, TR("WEITERE WERTE NUR MIT GELADENEM SPIEL.", "MORE VALUES ONLY WITH A GAME LOADED."), 2, 0xFF909090); }
+    if (c == 2 && P32(t, 0x80)) {
+        const char *pn; int n; y += 3 * s; sect(dx, &y, dw, TR("ERZEUGT", "PRODUCES"));
+        for (k = 0; k < 12 && (n = lair_makes((BYTE *)P32(t, 0x80), k, &pn)) > 0; k++) { type_label(nm, 40, pn); LROW("%d X %s", n, nm) }
+        if (!k) { text(dx, y, "-", 0xFF909090); y += lh; }
+    } else if (c < 2) {
+        int cnt = 0; const char *pn, *me = type_name(id); char fl[128]; fl[0] = 0;
+        for (i = 0; i < g_bn[2]; i++) { BYTE *lt = type_get(g_bl[2][i]); int q; if (!lt || !P32(lt, 0x80)) continue;
+            for (q = 0; q < 12 && lair_makes((BYTE *)P32(lt, 0x80), q, &pn) > 0; q++) if (!lstrcmpiA(pn, me)) { type_label(nm, 24, type_name(g_bl[2][i])); if (slen(fl) < 96) { if (cnt) scat(fl, ", "); scat(fl, nm); } cnt++; break; } }
+        if (cnt) { y += 3 * s; sect(dx, &y, dw, TR("KOMMT AUS", "COMES FROM")); wrap_text(dx, &y, dw, fl, 4, 0xFFE0E0E0); }
+    }
+#undef LROW
+}
 static void tab_debug(int x, int y, int w)
 {
     char l[96]; int s = g_s, lh = 10 * s, n, k;
@@ -1805,8 +2572,9 @@ static void tab_debug(int x, int y, int w)
     text(x, y, TR("DBG IM KOPF ERNEUT: ZURUECK ZU DEN REITERN", "DBG IN HEADER AGAIN: BACK TO TABS"), 0xFF909090);
 }
 
-#define NTABS 8
+#define NTABS 11
 #define TAB_KEYS 3
+#define TAB_SPELLS 9   /* v0.13 */
 /* The menu is an EmberSight panel: EmberSight draws frame, header (title, DBG, DE/EN, ZOOM), tabs, footer and cursor
    and owns the overlay mouse. Without embersight.dll there is no menu (settings from scaleup.ini stay active). */
 static void ui(void)
@@ -1814,8 +2582,8 @@ static void ui(void)
     ES_UI *u = g_esui;
     int s = g_s, lh = 10 * s, cw = u->w, yc, ch, xa = u->x, t, ingame;
     static int prevtab;
-    static const char *const tabl[2][NTABS] = { { "DRACHE", "ZIEL", "SCHWIERIG", "TASTEN", "BUFFS", "MISSION", "EXTRA", "BOUNTY" },
-                                                { "DRAGON", "TARGET", "DIFFICULTY", "KEYS", "BUFFS", "MISSION", "EXTRA", "BOUNTY" } };
+    static const char *const tabl[2][NTABS] = { { "DRACHE", "ZIEL", "SCHWIERIG", "TASTEN", "BUFFS", "MISSION", "EXTRA", "BOUNTY", "KOMPASS", "ZAUBER", "LEXIKON" },
+                                                { "DRAGON", "TARGET", "DIFFICULTY", "KEYS", "BUFFS", "MISSION", "EXTRA", "BOUNTY", "COMPASS", "SPELLS", "BESTIARY" } };
     g_click = u->click && !g_drag;
     ingame = g_U != 0;
     ch = 32 * lh;                                   /* content height (fixed, same for all tabs) */
@@ -1826,7 +2594,7 @@ static void ui(void)
     if (cfg.tab < 0 || cfg.tab > NTABS) cfg.tab = 0;
     u->y = u->top;
     t = u->tabs(u, tabl[g_en], 0, NTABS, cfg.tab == NTABS ? -1 : cfg.tab);
-    if (t >= 0 && t < NTABS && t != cfg.tab) { cfg.tab = t; ini_set("Overlay", "Tab", t); if (t != TAB_KEYS) g_capture = -1; }
+    if (t >= 0 && t < NTABS && t != cfg.tab) { cfg.tab = t; ini_set("Overlay", "Tab", t); g_capture = -1; }
     yc = u->y + s;
 
     switch (cfg.tab) {
@@ -1838,11 +2606,15 @@ static void ui(void)
     case 5: tab_world(xa, yc, cw, ch, ingame); break;
     case 6: tab_extra(xa, yc, cw); break;
     case 7: tab_bounty(xa, yc, cw); break;
+    case 8: tab_compass(xa, yc, cw); break;
+    case TAB_SPELLS: tab_spells(xa, yc, cw, ch, ingame && g_E != 0); break;
+    case 10: tab_lex(xa, yc, cw, ch); break;
     case NTABS: tab_debug(xa, yc, cw); break;
     }
     u->y = yc + ch;
 
     if (g_msgt > 0) { g_msgt--; u->footer(u, g_msg, 0xFF80FF80); }
+    else if (g_netlock && cfg.tab == 2) u->footer(u, TR("NETZSPIEL: GEGNER-WERTE, INVASION, LAIRS, ELITE GESPERRT", "NETWORK GAME: ENEMY VALUES, INVASION, LAIRS, ELITE LOCKED"), 0xFFFFC040);
     else u->footer(u, TR("X: SCHLIESSEN  -  KOPF ZIEHEN: VERSCHIEBEN", "X: CLOSE  -  DRAG HEADER: MOVE"), 0xFF707070);
 
     if (!g_btn && g_drag) {
@@ -1854,6 +2626,13 @@ static void ui(void)
         if (g_save & 2048) ini_set("AutoTarget", "MinDistance", cfg.aimmin);
         if (g_save & 4096) ini_set("Buffs", "Size", cfg.bufsz);
         if (g_save & 8192) ini_set("Bounty", "Size", bty.sz);
+        /* v0.13 */
+        if (g_save & 16384) ini_set("Elite", "EliteChance", cfg.elch);
+        if (g_save & 32768) ini_set("Elite", "EliteStrength", cfg.elst);
+        if (g_save & 65536) { ini_set("Autosave", "AutosaveInterval", cfg.asint); g_as_ms = 0; }
+        if (g_save & 131072) ini_set("Autosave", "AutosaveSlots", cfg.asslots);
+        if (g_save & 262144) ini_set("Compass", "CompassSize", cfg.cmpsz);
+        if (g_save & (524288 | 1048576)) { ini_set("Compass", "X", g_cfx); ini_set("Compass", "Y", g_cfy); }   /* v0.15 */
         g_save = 0; g_drag = 0;
     }
 }
@@ -1873,7 +2652,7 @@ static void es_poll(void)   /* once per frame: register the menu, language of Em
     }
     if (g_es_get) { ES_STATE st; memset(&st, 0, sizeof st); st.size = sizeof st; g_es_get(&st); g_en = st.en;
         g_opress = st.mouse && st.btn && !g_olast; g_olast = st.mouse && st.btn;
-        g_om = st.mouse; g_omx = st.mx; g_omy = st.my; g_obtn = st.btn; g_oover = st.over; g_orw = st.rw; g_orh = st.rh;
+        g_eshud = st.hudoff; g_om = st.mouse; g_omx = st.mx; g_omy = st.my; g_obtn = st.btn; g_oover = st.over; g_orw = st.rw; g_orh = st.rh;
         if (cfg.visible && !g_es_seen) { g_capture = -1; g_bpv = 0; }   /* window closed: stop key capture and buff example */
         cfg.visible = g_es_seen; g_es_seen = 0;
         g_es_single = g_es_show && !st.hubmode; }
@@ -1899,7 +2678,7 @@ static const DWORD ts_val[] = { 2, 0, 2, 0 };
 static int gfx_hud_hidden(void)
 {
     static int (__stdcall *f)(void); static int tried;
-    if (!tried) { HMODULE m = GetModuleHandleA("dragon_gfx.dll"); tried = 1; if (m) f = (int (__stdcall *)(void))GetProcAddress(m, "DG_HudHidden"); }
+    if (!tried) { HMODULE m = GetModuleHandleA("dragon_gfx.dll"); tried = 1; if (m && !(f = (int (__stdcall *)(void))GetProcAddress(m, "DG_HudHidden"))) f = (int (__stdcall *)(void))GetProcAddress(m, "_DG_HudHidden@0"); }   /* v0.14: up to gfx v1.27 only the decorated name was exported */
     return f ? f() : 0;
 }
 static void draw_overlay(void *dev)
@@ -1931,6 +2710,14 @@ static void draw_overlay(void *dev)
     g_k = buf_pct[cfg.bufsz] / 100.0f; g_uw = (int)(g_gw / g_k); g_uh = (int)(g_gh / g_k);
     if (cfg.buff || buff_pv()) buff_hud();
     if (bty_hud_on()) { g_k = bty_pct[bty.sz] / 100.0f; g_uw = (int)(g_gw / g_k); g_uh = (int)(g_gh / g_k); bty_hud(); }
+    if (!gfx_hud_hidden()) {   /* v0.13 */
+        int hub = g_eshud && !(cfg.visible && cfg.tab == 8);   /* v0.14: EmberSight "HUD OFF", except while the compass is being set up */
+        if (cmp_on() && !hub) { g_k = buf_pct[cfg.cmpsz] / 100.0f; g_uw = (int)(g_gw / g_k); g_uh = (int)(g_gh / g_k); cmp_hud(); }
+        g_k = 1; g_uw = g_gw; g_uh = g_gh;
+        if (g_nel && cfg.elmark && !g_eshud && in_world()) el_hud();
+        if (tn_on() && !g_eshud) tn_hud();
+        if (hmsg_on()) hmsg_hud();
+    }
     flush();
     if (dp) dp(0);
 
@@ -1960,10 +2747,30 @@ static void poll_keys(void)
         else if (!g_es_reg) logw("Menue-Taste: embersight.dll fehlt, kein Menue");
     }
     g_kd = d;
+    {   /* v0.13: spell set keys */
+        static BYTE kd[NSET]; int k;
+        for (k = 0; k < NSET; k++) {
+            int dn = g_setkey[k] > 0 && (GetAsyncKeyState(g_setkey[k]) & 0x8000) != 0;
+            if (dn && !kd[k] && g_U && !cfg.visible && !g_om && g_capture < 0 && !g_capblock) g_req_set = k + 1;
+            kd[k] = (BYTE)dn;
+        }
+    }
 }
 static void do_requests(void)   /* call game functions outside of Begin/EndScene */
 {
+    DWORD now = GetTickCount(); static DWORD vt;
     bty_pay();
+    /* v0.13 */
+    if (!in_world()) { g_nct = 0; g_nel = 0; g_ctt = 0; g_tn.e = 0; g_lh.e = 0; }
+    else {
+        static DWORD tt; if (cfg.tname && now - tt >= 150) { tt = now; tn_tick(); }   /* v0.14 */
+        if ((cmp_on() || (cfg.visible && cfg.tab == 8)) && (!g_ctt || now - g_ctt >= 1000)) { g_ctt = now ? now : 1; cmp_scan(); }
+        if (g_nel && now - vt >= 250) { vt = now; el_vis(); }
+    }
+    as_tick();
+    set_tick();
+    if (g_req_spt) sp_text();
+    if (g_req_inv && g_netlock) { g_req_inv = 0; scpy(g_msg, TR("IM NETZSPIEL GESPERRT", "LOCKED IN A NETWORK GAME")); g_msgt = 180; }
     if (g_req_inv) {
         int k = g_req_inv - 1, r = (find_player(), inv_start(k)); static const char *const iz[2][3] = { { "KLEINE", "MITTLERE", "GROSSE" }, { "SMALL", "MEDIUM", "BIG" } };
         g_req_inv = 0;
@@ -1989,12 +2796,13 @@ static HRESULT WINAPI hk_Present(void *dev, const void *a, const void *b, HWND w
     static int first = 1;
     if (first) { first = 0; logw("Present-Hook aktiv"); }
     find_player();
+    net_tick();
     tick();
     game_size();
     poll_keys();
     km_capture_poll(); if (g_capblock > 0) g_capblock--;
     es_poll();
-    if (g_U && (buff_pv() || (!gfx_hud_hidden() && ((cfg.buff && buff_active()) || bty_hud_on())))) draw_overlay(dev);
+    if (g_U && (buff_pv() || (!gfx_hud_hidden() && ((cfg.buff && buff_active()) || bty_hud_on() || cmp_on() || (g_nel && cfg.elmark) || tn_on() || hmsg_on())))) draw_overlay(dev);
     do_requests();
     return o_Present(dev, a, b, w, r);
 }

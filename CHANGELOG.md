@@ -1,6 +1,48 @@
 # ScaleUp (scaleup.dll) – Changelog
 
 Quality-of-life mod for "The I of the Dragon" (no cheats). Menu as EmberSight panel "SCALEUP".
+## v0.16 – 2026-12-25
+- Less work per frame: all 256 keys were asked from Windows in every frame, now only while a key is being assigned.
+
+## v0.15 – 2026-12-25
+Not tested in the game yet.
+- Fixed: the search for enemy names (v0.14), compass and elite enemies caused about nine slow frames per second in areas with many
+  objects. Memory checks are now remembered per page, and the search for names runs less often.
+- Compass: sliders HORIZONTAL and VERTICAL for the position, larger area to grab it with the mouse, yellow frame while the tab is open.
+
+## v0.14 – 2026-12-25
+Not tested in the game yet.
+- Enemy names in the game: name, level and HP bar above the enemy in front of the dragon, or for 5 s above the enemy hit last.
+  Switch NAMES IN GAME in the tab BESTIARY, on by default. `[Bestiary] EnemyNames`.
+- Bestiary: button LAST SEEN opens the entry of the enemy named last.
+- Fixed: compass, buff and bounty display, elite marker now disappear when the HUD is hidden with the graphics mod (HUD key,
+  photo mode). Compass, elite marker and enemy names are also hidden by HUD OFF in the EmberSight hub.
+
+## v0.13 – 2026-12-25
+Not tested in the game yet.
+- Autosave (tab EXTRA): saves every 5 to 30 minutes of play time into 1 to 5 rotating files `Saves\ScaleUp Auto 1.sav` to
+  `5.sav`, with preview picture. Waits during a fight (until 10 s after the last hit, 3 minutes at most), during dialogs and
+  below 25 % health; not in the tutorial, in network games, while transformed or as JetMan. Button SAVE NOW. Off by default.
+  `[Autosave] AutosaveInterval, AutosaveSlots, Last`.
+- New tab COMPASS: compass bar at the top or bottom of the screen with town and building site, lairs, items and mission
+  targets, with distance to the nearest target in view direction. Shows only places already uncovered on the minimap, except
+  mission targets. Each group can be switched off, size and place can be set, the bar can be dragged while the menu is open.
+  On by default. `[Compass]`.
+- New tab SPELLS: four spell sets per dragon type (save the current spell slots, load them by button or key) and the game's
+  own description of every spell with its values. `[SpellSets]`.
+- New tab BESTIARY: monsters, humans and lairs with health, damage, speed, resistances, XP value and what a lair produces,
+  read from the running game.
+- Elite enemies (tab DIFFICULTY): 2 to 35 % of the monsters are elites with more health (x2 / x3 / x5), damage, speed and XP,
+  marked in the game with name and health bar; they count as star enemies and three times for the bounty. Locked in network
+  games, off by default. `[Elite] EliteChance, EliteStrength, EliteMarker`.
+- Tabs saved by older versions are converted once (`[Overlay] TabOrder=3`).
+
+## v0.12 – 2026-12-25
+- Network game guard: while a network game runs (host or client), enemy values (HP, attack speed, move speed, regeneration),
+  invasions, new lairs despite town and lair speed are locked and the game values apply; they would only change the world on
+  one PC. The settings stay saved and apply again in single player. Damage to player, XP for kills, bounty and all functions
+  for the own dragon keep working. `[Network] Guard=0` in scaleup.ini switches the guard off.
+
 ## v0.11 – 2026-12-03
 - Mission texts are no longer part of the source (src\mistext.h removed): ScaleUp reads them on first use from the
   game's own Data\Scripts\English\MainMission.dsc (log line "Missionstexte: n von 48"). Without the file the page shows a notice.

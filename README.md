@@ -11,13 +11,16 @@ These functions were part of the [ROAR Trainer](https://github.com/o0ro/iotd-o0r
 - [Functions](#functions)
   - [DRAGON](#dragon) – status, no altitude limit
   - [TARGET](#target) – auto target mode and range
-  - [DIFFICULTY](#difficulty) – [Presets and sliders](#presets-and-sliders) · [Invasion](#invasion) · [Lairs](#lairs)
+  - [DIFFICULTY](#difficulty) – [Presets and sliders](#presets-and-sliders) · [Elite enemies](#elite-enemies) · [Invasion](#invasion) · [Lairs](#lairs)
   - [KEYS](#keys) – menu key, key mapper, repair controls
   - [BUFFS](#buffs) – [buff display](#buff-display), move it with the mouse
   - [MISSION](#mission) – current mission, [all 48 missions with full text](#mission-list)
-  - [EXTRA](#extra) – profiles, statistics
+  - [EXTRA](#extra) – profiles, statistics, autosave
   - [BOUNTY](#bounty) – bounty stages, challenges, progress display
-  - [Debug page](#debug-page-dbg)
+  - [COMPASS](#compass) – compass bar with towns, lairs, items and mission targets
+  - [SPELLS](#spells) – spell sets, spell descriptions
+  - [BESTIARY](#bestiary) – enemy values, enemy names in game
+  - [Debug page](#debug-page-dbg) · [Network games](#network-games)
 - [Files](#files) · [How it is loaded](#how-it-is-loaded)
 - [Build](#build) · [Changelog](#changelog) · [License](#license)
 
@@ -74,6 +77,9 @@ Global settings for all enemies. They apply to every enemy (not your own side, n
 | Move speed | 25 – 1000 % |
 | Regeneration | 25 – 1000 % |
 | XP for kills | 25 – 1000 % |
+
+#### Elite enemies
+2 to 35 % of the monsters become elites with more health (x2 / x3 / x5), damage, speed and XP, marked in game with name and health bar. They count as star enemies and three times for the bounty. Off by default, locked in network games. `[Elite] EliteChance, EliteStrength, EliteMarker`.
 
 #### Invasion
 | Function | Description |
@@ -136,6 +142,7 @@ Global settings for all enemies. They apply to every enemy (not your own side, n
 |---|---|
 | Profiles 1–4 | Save and load all ScaleUp settings. Names can be set in `scaleup.ini` (`[Profile1..4] Name=`) |
 | Statistics | Kills by the dragon, souls delivered, soul energy and play time – per session and total; reset button |
+| Autosave | Saves every 5 to 30 minutes of play time into 1 to 5 rotating files `Saves\ScaleUp Auto 1.sav` … `5.sav`, with preview picture. Waits during a fight, dialogs and below 25 % health; not in the tutorial, in network games, while transformed or as JetMan. **SAVE NOW** button. Off by default |
 
 <p align="center"><img src="screenshots/scaleup_menu_extra.png" width="500" alt="EXTRA tab"></p>
 
@@ -151,6 +158,24 @@ Extra rewards for fighting – optional, no cheat: you earn them by playing.
 
 <p align="center"><img src="screenshots/scaleup_menu_bounty.png" width="500" alt="BOUNTY tab"></p>
 
+### COMPASS
+Compass bar at the top or bottom of the screen with town and building site, lairs, items and mission targets, and the distance to the nearest target in view direction. Shows only places already uncovered on the minimap, except mission targets. Each group can be switched off; size and position can be set with sliders or by dragging the bar while the menu is open. On by default. Hidden while Dragon GFX hides the HUD.
+
+### SPELLS
+| Function | Description |
+|---|---|
+| Spell sets | Four sets per dragon type: save the current spell slots, load them by button or key |
+| Spell descriptions | The game's own description of every spell with its values |
+
+### BESTIARY
+| Function | Description |
+|---|---|
+| Bestiary | Monsters, humans and lairs with health, damage, speed, resistances, XP value and what a lair produces, read from the running game. **LAST SEEN** opens the entry of the enemy named last |
+| Names in game | Name, level and HP bar above the enemy in front of the dragon, or for 5 s above the enemy hit last. On by default. `[Bestiary] EnemyNames` |
+
+### Network games
+While a network game runs ([NetWing](https://github.com/o0ro/iotd-o0ro-NetWing), host or client), enemy values (HP, attack speed, move speed, regeneration), invasions, new lairs despite town, lair speed and elite enemies are locked and the game values apply, since they would change the world on one PC only. The settings stay saved and apply again in single player. Damage to the player, XP for kills, bounty and all functions for the own dragon keep working. `[Network] Guard=0` in `scaleup.ini` switches the guard off.
+
 ### Debug page (DBG)
 Detailed log in `scaleup.log` and the status of every hook (active / off and why). Off by default; version, hooks and errors are always logged.
 
@@ -158,7 +183,7 @@ Detailed log in `scaleup.log` and the status of every hook (active / off and why
 | File | Purpose |
 |---|---|
 | `scaleup.dll` | The mod (game folder) |
-| `scaleup-mod/scaleup.ini` | Settings (created by the mod): `[ScaleUp]` (Key = virtual key code, 122 = F11), `[Overlay]`, `[Dragon]`, `[AutoTarget]`, `[Buffs]`, `[Bounty]`, `[Difficulty]`, `[Keys]`, `[Profile1..4]`, `[Statistics]`, `[Debug]` |
+| `scaleup-mod/scaleup.ini` | Settings (created by the mod): `[ScaleUp]` (Key = virtual key code, 122 = F11), `[Overlay]`, `[Dragon]`, `[AutoTarget]`, `[Buffs]`, `[Bounty]`, `[Difficulty]`, `[Keys]`, `[Elite]`, `[Autosave]`, `[Compass]`, `[SpellSets]`, `[Bestiary]`, `[Network]`, `[Profile1..4]`, `[Statistics]`, `[Debug]` |
 | `scaleup-mod/scaleup.log` | Log |
 
 ### How it is loaded
