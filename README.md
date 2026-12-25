@@ -81,6 +81,8 @@ Global settings for all enemies. They apply to every enemy (not your own side, n
 #### Elite enemies
 2 to 35 % of the monsters become elites with more health (x2 / x3 / x5), damage, speed and XP, marked in game with name and health bar. They count as star enemies and three times for the bounty. Off by default, locked in network games. `[Elite] EliteChance, EliteStrength, EliteMarker`.
 
+<p align="center"><img src="screenshots/scaleup_menu_difficulty-elite.png" width="500" alt="DIFFICULTY tab with elite enemies"></p>
+
 #### Invasion
 | Function | Description |
 |---|---|
@@ -161,17 +163,23 @@ Extra rewards for fighting – optional, no cheat: you earn them by playing.
 ### COMPASS
 Compass bar at the top or bottom of the screen with town and building site, lairs, items and mission targets, and the distance to the nearest target in view direction. Shows only places already uncovered on the minimap, except mission targets. Each group can be switched off; size and position can be set with sliders or by dragging the bar while the menu is open. On by default. Hidden while Dragon GFX hides the HUD.
 
+<p align="center"><img src="screenshots/scaleup_menu_compass.png" width="500" alt="COMPASS tab"></p>
+
 ### SPELLS
 | Function | Description |
 |---|---|
 | Spell sets | Four sets per dragon type: save the current spell slots, load them by button or key |
 | Spell descriptions | The game's own description of every spell with its values |
 
+<p align="center"><img src="screenshots/scaleup_menu_spells.png" width="500" alt="SPELLS tab"></p>
+
 ### BESTIARY
 | Function | Description |
 |---|---|
 | Bestiary | Monsters, humans and lairs with health, damage, speed, resistances, XP value and what a lair produces, read from the running game. **LAST SEEN** opens the entry of the enemy named last |
 | Names in game | Name, level and HP bar above the enemy in front of the dragon, or for 5 s above the enemy hit last. On by default. `[Bestiary] EnemyNames` |
+
+<p align="center"><img src="screenshots/scaleup_menu_bestiary.png" width="500" alt="BESTIARY tab"></p>
 
 ### Network games
 While a network game runs ([NetWing](https://github.com/o0ro/iotd-o0ro-NetWing), host or client), enemy values (HP, attack speed, move speed, regeneration), invasions, new lairs despite town, lair speed and elite enemies are locked and the game values apply, since they would change the world on one PC only. The settings stay saved and apply again in single player. Damage to the player, XP for kills, bounty and all functions for the own dragon keep working. `[Network] Guard=0` in `scaleup.ini` switches the guard off.
